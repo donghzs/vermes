@@ -259,11 +259,68 @@ def _vermes_counterpart(upstream_path: str) -> tuple[str, str]:
     return upstream_path, "无"
 
 
+# ---------------------------------------------------------------------------
+# intake × §7c 台账去重（2026-11-09）
+#
+# 实测：`3ed40556cea1`（上游 #113270）早在 `f9d6a8e561` 落地，§7c 记为
+# L-005 + L-016 续期，且已在 main —— 但 intake 仍每天把它标「移植/评估」，
+# 人月更时就得重新考古一遍。台账里同一 hash 会写成 10/12 位、一格可含多个
+# 来源（L-040），统一按前 10 位比较（intake 侧用 `h[:12]`）。
+# 采纳 / 重写 / 拒绝 / 暂缓都算「已判定」；带「复查点」的条目仍提示 churn 复查。
+_LEDGER_HASH_RE = re.compile(r"`([0-9a-fA-F]{7,40})`")
+
+
+def parse_adjudicated_hashes(manifest_path: str | None = None) -> dict[str, tuple[str, bool]]:
+    """解析 §7c TAKEALONG_LEDGER，返回 ``{hash 前 10 位: (L-id, 是否需 churn 复查)}``。
+
+    只认 ``<!--TAKEALONG_LEDGER:START-->``…``END-->`` 块内的 ``L-xxx`` 行；
+    块外出现的 hash（正文引用）不算已判定。
+    """
+    src = manifest_path or MANIFEST_PATH
+    if not os.path.exists(src):
+        return {}
+    text = open(src, encoding="utf-8").read()
+    m = re.search(
+        r"<!--TAKEALONG_LEDGER:START-->\s*(.*?)<!--TAKEALONG_LEDGER:END-->", text, re.S
+    )
+    if not m:
+        return {}
+    out: dict[str, tuple[str, bool]] = {}
+    for line in m.group(1).splitlines():
+        line = line.strip()
+        if not line.startswith("|"):
+            continue
+        cells = [c.strip() for c in line.strip("|").split("|")]
+        if len(cells) < 2 or not re.match(r"^\*?L-\d+", cells[0]):
+            continue
+        lid = cells[0].lstrip("*").strip()
+        needs_review = "复查点" in line
+        for h in _LEDGER_HASH_RE.findall(cells[1]):
+            out.setdefault(h.lower()[:10], (lid, needs_review))
+    return out
+
+
+def intake_suggestion(
+    verdict: str, commit_hash: str, adjudicated: dict[str, tuple[str, bool]]
+) -> str:
+    """单条候选的「建议」列：台账已判定优先，否则按对应物/产品面/红线/无分流。"""
+    hit = adjudicated.get(commit_hash.lower()[:10])
+    if hit:
+        lid, needs_review = hit
+        return f"已判定（{lid}）· " + ("churn 复查" if needs_review else "免重复评估")
+    return {
+        "有对应物": "移植/评估",
+        "产品面": "不判（产品面默认不取长）",
+        "红线": "红线只读",
+        "无": "人工判",
+    }[verdict]
+
+
 def cmd_intake(args: argparse.Namespace) -> int:
     """意图级巡检：上游安全/正确性修复 → Vermes 有对应物/红线/无 清单。
 
     只出清单，不自动改代码。人月更：跑脚本 → 读清单 → 采纳则改代码+契约测试
-    + TAKEALONG §7c → 拒绝也记一行。
+    + TAKEALONG §7c → 拒绝也记一行。§7c 已判定的 hash 直接标注，不重复入队。
     """
     up_repo = os.path.expanduser(args.upstream_repo)
     if not os.path.isdir(os.path.join(up_repo, ".git")):
@@ -281,6 +338,8 @@ def cmd_intake(args: argparse.Namespace) -> int:
     if not commits:
         print("[intake] 无提交")
         return 0
+
+    adjudicated = parse_adjudicated_hashes()
 
     # 逐条判定
     rows: list[dict] = []
@@ -353,18 +412,14 @@ def cmd_intake(args: argparse.Namespace) -> int:
         f"| 产品面（不判·默认不取长） | {n_product} |",
         f"| 红线（own 区，只读） | {n_redline} |",
         f"| 无对应物（人工判） | {n_none} |",
+        f"| §7c 已判定（台账命中，不重复入队） | {sum(1 for r in rows if r['hash'].lower()[:10] in adjudicated)} |",
         "",
         "## 1. 候选清单\n",
         "| 信号 | hash | 日期 | 主题 | Vermes 对应物 | 建议 |",
         "|---|---|---|---|---|---|",
     ]
     for r in rows:
-        sug = {
-            "有对应物": "移植/评估",
-            "产品面": "不判（产品面默认不取长）",
-            "红线": "红线只读",
-            "无": "人工判",
-        }[r["verdict"]]
+        sug = intake_suggestion(r["verdict"], r["hash"], adjudicated)
         if r["verdict"] == "有对应物":
             vm_disp = r["vermes"]
         elif r["verdict"] == "产品面":
@@ -380,6 +435,7 @@ def cmd_intake(args: argparse.Namespace) -> int:
         )
     lines.append("")
     lines.append("## 2. 处置纪律\n")
+    lines.append("0. **台账去重**：hash 命中 §7c（含采纳/重写/拒绝/暂缓）即标「已判定（L-xxx）· 免重复评估」；带复查点的标「churn 复查」，仍需按登记时的复查条件复核。")
     lines.append("1. 采纳：改代码 + 契约测试 + TAKEALONG_LEDGER §7c 登记（含来源 commit/落点/验收/人时/上游后续变更次数）。")
     lines.append("2. 拒绝：也在 §7c 记一行（防重复考古）。")
     lines.append("3. **产品面（§7c 分流②）**：默认不取长；intake 已标「不判」，L 表只留一行说明。要取必须先证明「不引入 Vermes 没有的上游抽象」。")
@@ -389,7 +445,8 @@ def cmd_intake(args: argparse.Namespace) -> int:
     os.makedirs(REPORTS_DIR, exist_ok=True)
     with open(out_path, "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines) + "\n")
-    print(f"[intake] 候选 {len(rows)} 条（GHSA {n_ghsa} / fixsec {n_fixsec} / 安全语义 {n_security_semantic} / 有对应物 {n_counterpart}）")
+    n_done = sum(1 for r in rows if r["hash"].lower()[:10] in adjudicated)
+    print(f"[intake] 候选 {len(rows)} 条（GHSA {n_ghsa} / fixsec {n_fixsec} / 安全语义 {n_security_semantic} / 有对应物 {n_counterpart} / §7c 已判定 {n_done}）")
     print(f"[intake] 报告 → {out_path}")
     return 0
 
