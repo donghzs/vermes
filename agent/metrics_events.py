@@ -65,3 +65,33 @@ def emit_turn_metrics_event(
             record_tool_call(_tn, _api_latency / max(len(_tool_names_this_turn), 1))
     except Exception:
         pass  # scheduler metrics are best-effort - never block turn completion
+
+
+def record_api_usage_metrics(
+    duration_ms: float,
+    prompt_tokens: int = 0,
+    completion_tokens: int = 0,
+    *,
+    error: bool = False,
+) -> None:
+    """把一次 LLM API 调用的真实 token / 耗时送进进程级 metrics（best-effort）。
+
+    背景（2026-11-15 首期生态雷达）：``agent.metrics.record_llm_call`` 只有定义、
+    生产零调用（仅 tests 里 5 处），导致 ``vermes_llm_tokens_*`` 计数器恒为 0，
+    「执行质量效率比」没有分母。session 级累计虽有，但无法跨会话聚合、按工具归因。
+
+    与 ``emit_turn_metrics_event`` 同一纪律：任何异常都吞掉，绝不阻塞 turn loop。
+    当前只覆盖「响应带 usage」的调用；无 usage 的响应与 API 错误路径尚未计入，
+    属后续 P1 面，不要在这里假装已经闭环。
+    """
+    try:
+        from agent.metrics import record_llm_call
+
+        record_llm_call(
+            duration_ms,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            error=error,
+        )
+    except Exception:
+        pass
