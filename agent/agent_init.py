@@ -1692,6 +1692,9 @@ def init_agent(
     agent.session_output_tokens = 0
     agent.session_cache_read_tokens = 0
     agent.session_cache_write_tokens = 0
+    # Per-turn cache-read evidence for the compression scheduler's CacheObserver.
+    # Reset to None after each turn's metrics emit; None = no positive evidence.
+    agent._turn_cache_read_tokens = 0
     agent.session_reasoning_tokens = 0
     agent.session_estimated_cost_usd = 0.0
     agent.session_cost_status = "unknown"

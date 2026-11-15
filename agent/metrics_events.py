@@ -55,7 +55,10 @@ def emit_turn_metrics_event(
             approx_tokens=approx_tokens,
             tool_calls_this_turn=len(_tool_names_this_turn),
             tool_names_this_turn=_tool_names_this_turn,
+            cache_read_tokens=getattr(agent, "_turn_cache_read_tokens", 0),
         ))
+        # Consumed for this turn — reset so the next turn starts from zero.
+        agent._turn_cache_read_tokens = 0
         agent._current_turn_tool_names = _tool_names_this_turn
         agent._last_turn_tool_names = _tool_names_this_turn
         # ── Route D metrics ──

@@ -109,6 +109,11 @@ class TurnMetrics:
     approx_tokens: int               # estimated input tokens this turn
     tool_calls_this_turn: int        # how many tool calls in this batch
     tool_names_this_turn: List[str]  # which tools were called
+    # Hard evidence from the provider response. Only a positive count is
+    # authoritative (a real cache hit). 0/None cannot distinguish "provider
+    # does not report cache tokens" from "genuine miss", so both fall back to
+    # latency inference — never turn an unreported field into a false miss.
+    cache_read_tokens: Optional[int] = None
 
 
 class CacheObserver:
@@ -165,8 +170,21 @@ class CacheObserver:
             return self._observed_window
         return self._initial_window
 
-    def record_turn(self, latency_ms: float) -> None:
-        """Feed a turn's latency into the observer."""
+    def record_turn(self, latency_ms: float, cache_read_tokens: Optional[int] = None) -> None:
+        """Feed a turn into the observer.
+
+        Evidence priority (takealong from Hermes 4a89bc6c02 prompt-cache clock):
+          1. ``cache_read_tokens > 0`` from the provider response — an
+             authoritative cache hit (the provider cannot report cache reads
+             that did not happen).
+          2. latency ratio vs. baseline — the legacy inference, used when the
+             provider reports 0 / omits the field. A 0 is NOT treated as a
+             confirmed miss: most providers leave cache-read at 0 when they
+             do not surface the field, and calling that a miss would shrink
+             the window on every healthy session.
+
+        Never let a missing/unreported evidence field become a false signal.
+        """
         self._turn_count += 1
         self._latencies.append(latency_ms)
 
@@ -180,32 +198,44 @@ class CacheObserver:
             return
 
         if self._baseline_latency_ms <= 0:
-            # No valid baseline yet (e.g., turn 1 had 0 latency)
+            # No valid baseline (e.g. turn 1 had 0 latency). Keep the legacy
+            # no-op behaviour rather than dividing by zero downstream.
             return
 
-        ratio = latency_ms / self._baseline_latency_ms
-
-        if ratio <= self.CACHE_HIT_RATIO:
+        if cache_read_tokens is not None and cache_read_tokens > 0:
+            # Positive count = a real cache hit. Authoritative; skip latency.
             self._consecutive_fast_turns += 1
             self._consecutive_slow_turns = 0
             logger.debug(
-                "CacheObserver: turn %d likely cache HIT (ratio=%.2f, fast streak=%d)",
-                self._turn_count, ratio, self._consecutive_fast_turns,
-            )
-        elif ratio >= self.CACHE_MISS_RATIO:
-            self._consecutive_slow_turns += 1
-            self._consecutive_fast_turns = 0
-            logger.debug(
-                "CacheObserver: turn %d likely cache MISS (ratio=%.2f, slow streak=%d)",
-                self._turn_count, ratio, self._consecutive_slow_turns,
+                "CacheObserver: turn %d cache evidence read_tokens=%d → HIT (fast streak=%d)",
+                self._turn_count, cache_read_tokens, self._consecutive_fast_turns,
             )
         else:
-            # Neutral zone — neither clearly hit nor miss
-            # Don't reset streaks, but don't increment either
-            logger.debug(
-                "CacheObserver: turn %d neutral (ratio=%.2f)",
-                self._turn_count, ratio,
-            )
+            # Zero or unreported → fall back to the latency inference. Never
+            # convert a 0 into a confirmed MISS (see record_turn docstring).
+            ratio = latency_ms / self._baseline_latency_ms
+
+            if ratio <= self.CACHE_HIT_RATIO:
+                self._consecutive_fast_turns += 1
+                self._consecutive_slow_turns = 0
+                logger.debug(
+                    "CacheObserver: turn %d likely cache HIT (ratio=%.2f, fast streak=%d)",
+                    self._turn_count, ratio, self._consecutive_fast_turns,
+                )
+            elif ratio >= self.CACHE_MISS_RATIO:
+                self._consecutive_slow_turns += 1
+                self._consecutive_fast_turns = 0
+                logger.debug(
+                    "CacheObserver: turn %d likely cache MISS (ratio=%.2f, slow streak=%d)",
+                    self._turn_count, ratio, self._consecutive_slow_turns,
+                )
+            else:
+                # Neutral zone — neither clearly hit nor miss
+                # Don't reset streaks, but don't increment either
+                logger.debug(
+                    "CacheObserver: turn %d neutral (ratio=%.2f)",
+                    self._turn_count, ratio,
+                )
 
         # Update observed window from turn 3 onward
         if self._turn_count >= 2:
@@ -346,9 +376,10 @@ class CompressionScheduler:
         """Feed turn-completion metrics into the scheduler and cache observer."""
         self._turn_count += 1
 
-        # Feed latency to cache observer for dynamic window adjustment
+        # Feed the observer. Response-reported cache-read tokens are authoritative
+        # evidence; latency is only the fallback when the provider omits them.
         if metrics.api_latency_ms > 0:
-            self._cache_observer.record_turn(metrics.api_latency_ms)
+            self._cache_observer.record_turn(metrics.api_latency_ms, metrics.cache_read_tokens)
 
         # Track tool name changes for decision-point detection
         self._last_tool_names = list(metrics.tool_names_this_turn)
