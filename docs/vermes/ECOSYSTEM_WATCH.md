@@ -41,7 +41,9 @@ L-042 修复）。生态候选没有上游 commit hash，**不得写进 §7c**�
 
 | 级别 | 源 | 说明 |
 |---|---|---|
-| A | `NousResearch/hermes-agent` | fork 同源，可直接评估；由血缘追踪覆盖，周报只汇总 delta |
+| **A★** | `NousResearch/hermes-agent` | **董董 2026-11-16 点名优先**。fork 同源，MIT，代码可评估/可搬运（走 §7c 台账）；由血缘追踪覆盖，周报只汇总 delta |
+| **A★** | `deepseek-ai/deepseek-harness`（dsh） | **董董 2026-11-16 点名优先**。MIT，everything-is-a-plugin + Cordis；**机制借鉴，代码不可直搬**（Node/Cordis 栈 ≠ Python） |
+| **A★** | WorkBuddy（本机宿主） | **董董 2026-11-16 点名优先**。同机、可实地审计；核心实现不可见，只审计可见纪律/配置/skill 约定；**注意存在 Vermes 反向领先的项**（见专项报告） |
 | A | MCP 规范 SEP、官方 SDK changelog | 协议层变化影响注册与技能分发 |
 | B | Claude Code、OpenAI Codex CLI、Cline、OpenHands、Aider、SWE-agent | 编码 / 通用 agent 的产品与执行机制 |
 | B | LangChain / LangGraph、CrewAI、MS Agent Framework、Dify、Letta、Strands | 框架层压缩 / 路由 / eval / 记忆 |
@@ -49,6 +51,8 @@ L-042 修复）。生态候选没有上游 commit hash，**不得写进 §7c**�
 | D | 周报 / 聚合站（如 W.ai global-ai-agent-weekly） | 只作线索，必须回溯到一手 release 才进主表 |
 
 新项目按实际检索结果加入；查不到就不写，不为了表格好看编条目。
+
+> **A★ 三源专项**：`reports/ecosystem-focus-20261116.md`（2026-11-16）。三源的取长边界不同：Hermes 可搬代码并登记 §7c；DeepSeek harness / WorkBuddy 只能借鉴机制，**其候选一律不写 §7c**（外部项目无上游 commit hash，会污染 upstream_watch 的标记块去重）。
 
 ## 4. 三维度判定口径
 
