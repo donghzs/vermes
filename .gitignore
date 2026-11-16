@@ -133,6 +133,9 @@ reports/.canary-state/
 reports/dist-boundary-*.md
 reports/upstream-intent-*.md
 reports/upstream-watch-*.md
+# 生态雷达周扫（自动化「Vermes 生态雷达周扫」机器产物，每周一跑，不入库；
+# 需人工裁决的结论沉淀到 ecosystem-focus-*.md / ecosystem-alma-*.md 这类手工报告）
+reports/ecosystem-radar-*.md
 reports/.canary-state.json
 
 # pytest 暂存 / scholarforge PDF 导出测试泄漏到仓库根的临时文件
