@@ -2233,6 +2233,13 @@ def run_conversation(
                         api_duration, _cache_pct,
                     )
 
+                    # Route D metrics：真实 token 进进程级计数器。2026-11-15 前
+                    # record_llm_call 只有定义、生产零调用，vermes_llm_tokens_* 恒为 0。
+                    from agent.metrics_events import record_api_usage_metrics
+                    record_api_usage_metrics(
+                        api_duration * 1000.0, prompt_tokens, completion_tokens
+                    )
+
                     cost_result = estimate_usage_cost(
                         agent.model,
                         canonical_usage,
