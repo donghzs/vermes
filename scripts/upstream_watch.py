@@ -57,7 +57,15 @@ MANIFEST_PATH = os.path.join(ROOT, "docs", "DISTRIBUTION_MANIFEST.md")
 # 冻结锚：Vermes 侧“从这里开始算契约税”的不可移动 ref。发版 tag 可以动，这个不能动。
 FREEZE_REF = "888bf8a344"
 
-UPSTREAM_REF = "upstream/main"
+UPSTREAM_REF = "upstream/main"  # watch 的默认候选；实际按 ref 新鲜度自动选
+
+# 上游镜像的本地 main 分支可能长期不推进：曾出现镜像 main 停在 2026-09-19，
+# 而同一仓库 origin/main 已到 2026-11-08 —— 扫 HEAD 会每天重复输出同一批老提交，
+# 近 7 周上游更新完全不进候选清单。两个子命令的 ref 空间不同，候选必须分开：
+# watch 跑在 Vermes 仓（那里的 origin/main 是自己的主分支，绝不能当上游），
+# intake 跑在 ~/.hermes/hermes-agent 镜像仓。
+WATCH_REF_CANDIDATES = ("upstream/main", "upstream2/main")
+INTAKE_REF_CANDIDATES = ("origin/main", "upstream/main", "main", "HEAD")
 
 # ---------------------------------------------------------------------------
 # 发行版分区（与 docs/DISTRIBUTION_MANIFEST.md 保持一致）
@@ -259,28 +267,94 @@ def _vermes_counterpart(upstream_path: str) -> tuple[str, str]:
     return upstream_path, "无"
 
 
+# ---------------------------------------------------------------------------
+# intake × §7c 台账去重（2026-11-09）
+#
+# 实测：`3ed40556cea1`（上游 #113270）早在 `f9d6a8e561` 落地，§7c 记为
+# L-005 + L-016 续期，且已在 main —— 但 intake 仍每天把它标「移植/评估」，
+# 人月更时就得重新考古一遍。台账里同一 hash 会写成 10/12 位、一格可含多个
+# 来源（L-040），统一按前 10 位比较（intake 侧用 `h[:12]`）。
+# 采纳 / 重写 / 拒绝 / 暂缓都算「已判定」；带「复查点」的条目仍提示 churn 复查。
+_LEDGER_HASH_RE = re.compile(r"`([0-9a-fA-F]{7,40})`")
+
+
+def parse_adjudicated_hashes(manifest_path: str | None = None) -> dict[str, tuple[str, bool]]:
+    """解析 §7c TAKEALONG_LEDGER，返回 ``{hash 前 10 位: (L-id, 是否需 churn 复查)}``。
+
+    只认 ``<!--TAKEALONG_LEDGER:START-->``…``END-->`` 块内的 ``L-xxx`` 行；
+    块外出现的 hash（正文引用）不算已判定。
+    """
+    src = manifest_path or MANIFEST_PATH
+    if not os.path.exists(src):
+        return {}
+    text = open(src, encoding="utf-8").read()
+    m = re.search(
+        r"<!--TAKEALONG_LEDGER:START-->\s*(.*?)<!--TAKEALONG_LEDGER:END-->", text, re.S
+    )
+    if not m:
+        return {}
+    out: dict[str, tuple[str, bool]] = {}
+    for line in m.group(1).splitlines():
+        line = line.strip()
+        if not line.startswith("|"):
+            continue
+        cells = [c.strip() for c in line.strip("|").split("|")]
+        if len(cells) < 2 or not re.match(r"^\*?L-\d+", cells[0]):
+            continue
+        lid = cells[0].lstrip("*").strip()
+        needs_review = "复查点" in line
+        for h in _LEDGER_HASH_RE.findall(cells[1]):
+            out.setdefault(h.lower()[:10], (lid, needs_review))
+    return out
+
+
+def intake_suggestion(
+    verdict: str, commit_hash: str, adjudicated: dict[str, tuple[str, bool]]
+) -> str:
+    """单条候选的「建议」列：台账已判定优先，否则按对应物/产品面/红线/无分流。"""
+    hit = adjudicated.get(commit_hash.lower()[:10])
+    if hit:
+        lid, needs_review = hit
+        return f"已判定（{lid}）· " + ("churn 复查" if needs_review else "免重复评估")
+    return {
+        "有对应物": "移植/评估",
+        "产品面": "不判（产品面默认不取长）",
+        "红线": "红线只读",
+        "无": "人工判",
+    }[verdict]
+
+
 def cmd_intake(args: argparse.Namespace) -> int:
     """意图级巡检：上游安全/正确性修复 → Vermes 有对应物/红线/无 清单。
 
     只出清单，不自动改代码。人月更：跑脚本 → 读清单 → 采纳则改代码+契约测试
-    + TAKEALONG §7c → 拒绝也记一行。
+    + TAKEALONG §7c → 拒绝也记一行。§7c 已判定的 hash 直接标注，不重复入队。
     """
     up_repo = os.path.expanduser(args.upstream_repo)
     if not os.path.isdir(os.path.join(up_repo, ".git")):
         print(f"[error] 上游仓库不存在: {up_repo}", file=sys.stderr)
         return 2
 
-    head = git_at(up_repo, "rev-parse", "--short", "HEAD").strip()
-    since = args.since or git_at(up_repo, "describe", "--tags", "--abbrev=0", "HEAD").strip()
+    if getattr(args, "fetch", False):
+        print("[intake] git -C <upstream> fetch origin --tags --prune ...")
+        git_at(up_repo, "fetch", "origin", "--tags", "--prune")
+    up_ref = getattr(args, "upstream_ref", None) or resolve_upstream_ref(
+        up_repo, INTAKE_REF_CANDIDATES
+    )[0]
+    head = git_at(up_repo, "rev-parse", "--short", up_ref).strip()
+    head_date = git_at(up_repo, "log", "-1", "--format=%cs", up_ref).strip()
+    since = args.since or git_at(up_repo, "describe", "--tags", "--abbrev=0", up_ref).strip()
     if not since:
         print("[error] 无法确定上游基线，请用 --since 指定", file=sys.stderr)
         return 2
 
-    print(f"[intake] 上游 {since} → {head}，上限 {args.max} commits")
-    commits = collect_commits_from(up_repo, f"{since}..HEAD", args.max)
+    print(f"[intake] 上游 {since} → {up_ref} ({head} @ {head_date})，上限 {args.max} commits")
+    commits = collect_commits_from(up_repo, f"{since}..{up_ref}", args.max)
     if not commits:
         print("[intake] 无提交")
         return 0
+
+    adjudicated = parse_adjudicated_hashes()
 
     # 逐条判定
     rows: list[dict] = []
@@ -336,10 +410,12 @@ def cmd_intake(args: argparse.Namespace) -> int:
     cmdline = (
         f"python3 scripts/upstream_watch.py intake"
         f" --since {since} --max {args.max} --upstream-repo {args.upstream_repo}"
+        f" --upstream-ref {up_ref}"
     )
     lines: list[str] = [
         f"# 上游意图级巡检 · 安全/正确性修复候选（{datetime.now():%Y-%m-%d}）\n",
-        f"> 上游 `{since}` → `{head}`，扫描 {len(commits)} commits（上限 --max {args.max}），命中候选 {len(rows)} 条。",
+        f"> 上游 `{since}` → `{up_ref}`（`{head}` @ {head_date}），扫描 {len(commits)} commits（上限 --max {args.max}），命中候选 {len(rows)} 条。",
+        f"> **ref 新鲜度**：自动从 {', '.join(INTAKE_REF_CANDIDATES)} 中取 committer 时间最新者；本地 main 长期不推进时不再空转。",
         f"> 命令行：`{cmdline}`",
         "> 只出清单不自动改代码；人月更，采纳→改代码+契约测试+TAKEALONG §7c，拒绝也记一行。",
         "> **「建议」列是脚本预判，最终以人工 ledger 为准。**\n",
@@ -353,18 +429,14 @@ def cmd_intake(args: argparse.Namespace) -> int:
         f"| 产品面（不判·默认不取长） | {n_product} |",
         f"| 红线（own 区，只读） | {n_redline} |",
         f"| 无对应物（人工判） | {n_none} |",
+        f"| §7c 已判定（台账命中，不重复入队） | {sum(1 for r in rows if r['hash'].lower()[:10] in adjudicated)} |",
         "",
         "## 1. 候选清单\n",
         "| 信号 | hash | 日期 | 主题 | Vermes 对应物 | 建议 |",
         "|---|---|---|---|---|---|",
     ]
     for r in rows:
-        sug = {
-            "有对应物": "移植/评估",
-            "产品面": "不判（产品面默认不取长）",
-            "红线": "红线只读",
-            "无": "人工判",
-        }[r["verdict"]]
+        sug = intake_suggestion(r["verdict"], r["hash"], adjudicated)
         if r["verdict"] == "有对应物":
             vm_disp = r["vermes"]
         elif r["verdict"] == "产品面":
@@ -380,6 +452,7 @@ def cmd_intake(args: argparse.Namespace) -> int:
         )
     lines.append("")
     lines.append("## 2. 处置纪律\n")
+    lines.append("0. **台账去重**：hash 命中 §7c（含采纳/重写/拒绝/暂缓）即标「已判定（L-xxx）· 免重复评估」；带复查点的标「churn 复查」，仍需按登记时的复查条件复核。")
     lines.append("1. 采纳：改代码 + 契约测试 + TAKEALONG_LEDGER §7c 登记（含来源 commit/落点/验收/人时/上游后续变更次数）。")
     lines.append("2. 拒绝：也在 §7c 记一行（防重复考古）。")
     lines.append("3. **产品面（§7c 分流②）**：默认不取长；intake 已标「不判」，L 表只留一行说明。要取必须先证明「不引入 Vermes 没有的上游抽象」。")
@@ -389,7 +462,8 @@ def cmd_intake(args: argparse.Namespace) -> int:
     os.makedirs(REPORTS_DIR, exist_ok=True)
     with open(out_path, "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines) + "\n")
-    print(f"[intake] 候选 {len(rows)} 条（GHSA {n_ghsa} / fixsec {n_fixsec} / 安全语义 {n_security_semantic} / 有对应物 {n_counterpart}）")
+    n_done = sum(1 for r in rows if r["hash"].lower()[:10] in adjudicated)
+    print(f"[intake] 候选 {len(rows)} 条（GHSA {n_ghsa} / fixsec {n_fixsec} / 安全语义 {n_security_semantic} / 有对应物 {n_counterpart} / §7c 已判定 {n_done}）")
     print(f"[intake] 报告 → {out_path}")
     return 0
 
@@ -409,6 +483,41 @@ def git_at(repo: str, *args: str) -> str:
     except subprocess.CalledProcessError as exc:
         print(f"[warn] git {' '.join(args)} 失败: {exc.stderr.strip()[:200]}", file=sys.stderr)
         return ""
+
+
+def resolve_upstream_ref(
+    repo: str, candidates: tuple[str, ...]
+) -> tuple[str, str, str]:
+    """在候选上游 ref 中按 committer 时间挑最新的一个。
+
+    返回 ``(ref, 12 位 hash, YYYY-MM-DD)``；全部解析失败时退化为 ``("HEAD", "", "")``。
+    只读、不 fetch、不移动任何分支。用 for-each-ref 一次取全，避免对不存在的
+    ref 逐个 rev-parse 打出满屏 warn。
+    """
+    out = git_at(
+        repo, "for-each-ref",
+        "--format=%(refname:short) %(committerdate:unix) %(objectname) %(committerdate:short)",
+        "refs/remotes", "refs/heads",
+    )
+    best: tuple[int, str, str, str] | None = None
+    for line in out.splitlines():
+        parts = line.split()
+        if (
+            len(parts) < 4
+            or parts[0] not in candidates
+            or not parts[1].lstrip("-").isdigit()
+        ):
+            continue
+        cand = (int(parts[1]), parts[0], parts[2], parts[3])
+        if best is None or cand[0] > best[0]:
+            best = cand
+    if best is not None:
+        return (best[1], best[2][:12], best[3])
+    if "HEAD" in candidates:
+        h = git_at(repo, "rev-parse", "--short", "HEAD").strip()
+        d = git_at(repo, "log", "-1", "--format=%cs", "HEAD").strip()
+        return ("HEAD", h[:12], d)
+    return ("", "", "")
 
 
 def classify(path: str) -> str:
@@ -612,18 +721,21 @@ def cmd_watch(args: argparse.Namespace) -> int:
         print("[watch] git fetch upstream --tags --prune ...")
         git("fetch", "upstream", "--tags", "--prune")
 
-    head = git("rev-parse", "--short", UPSTREAM_REF).strip()
+    up_ref = getattr(args, "upstream_ref", None) or resolve_upstream_ref(
+        ROOT, WATCH_REF_CANDIDATES
+    )[0]
+    head = git("rev-parse", "--short", up_ref).strip() if up_ref else ""
     if not head:
-        print(f"[error] 无法解析 {UPSTREAM_REF}；先 `git fetch upstream`", file=sys.stderr)
+        print("[error] 无法解析上游 ref；先 `git fetch upstream --tags --prune`", file=sys.stderr)
         return 2
 
-    since = args.since or load_baseline() or git("describe", "--tags", "--abbrev=0", UPSTREAM_REF).strip()
+    since = args.since or load_baseline() or git("describe", "--tags", "--abbrev=0", up_ref).strip()
     if not since:
         print("[error] 无法确定基线，请用 --since 指定（如 v2026.9.14）", file=sys.stderr)
         return 2
 
-    print(f"[watch] 基线 {since} → {UPSTREAM_REF} ({head})，上限 {args.max} commits")
-    commits = collect_commits(f"{since}..{UPSTREAM_REF}", args.max)
+    print(f"[watch] 基线 {since} → {up_ref} ({head})，上限 {args.max} commits")
+    commits = collect_commits(f"{since}..{up_ref}", args.max)
     if not commits:
         print("[watch] 无新增提交（或区间为空）")
         return 0
@@ -893,6 +1005,7 @@ def main() -> int:
     w.add_argument("--since", default=None, help="基线 ref（默认读基线文件，再退化为上游最新 tag）")
     w.add_argument("--max", type=int, default=2000, help="扫描 commit 上限")
     w.add_argument("--fetch", action="store_true", help="先 git fetch upstream")
+    w.add_argument("--upstream-ref", default=None, help="显式指定上游 ref（默认从 upstream/main、upstream2/main 中取最新）")
     w.add_argument("--dry-run", action="store_true", help="不推进基线")
     w.set_defaults(func=cmd_watch)
 
@@ -905,6 +1018,8 @@ def main() -> int:
     i.add_argument("--since", default=None, help="上游基线 ref（默认上游最新 tag）")
     i.add_argument("--max", type=int, default=8000, help="扫描 commit 上限（默认 8000，覆盖数月；上次巡检以来的全量建议用 --since）")
     i.add_argument("--upstream-repo", default="~/.hermes/hermes-agent", help="上游仓库路径（默认 ~/.hermes/hermes-agent）")
+    i.add_argument("--upstream-ref", default=None, help="显式指定上游 ref（默认从 origin/main、upstream/main、main、HEAD 中取最新）")
+    i.add_argument("--fetch", action="store_true", help="先在上游镜像仓 git fetch origin --tags --prune")
     i.set_defaults(func=cmd_intake)
 
     args = ap.parse_args()
