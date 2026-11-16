@@ -104,6 +104,21 @@ _EMBED_MODEL_CACHE_TTL_SECS = 7 * 86400
 _EMBEDDING_RERANK_ENABLED = os.environ.get("VERMES_RERANK_EMBEDDING", "").lower() in ("1", "true", "yes")
 _EMBEDDING_RERANK_BLEND = 0.3  # weight given to semantic cosine vs composite score
 
+# Opt-in hard similarity floor for semantic recall (takealong from Alma's
+# long-term memory design). Default None = zero behavior change. When set,
+# candidates whose query↔content embedding cosine falls below the floor are
+# dropped *before* top_k truncation, so low-relevance hits never pollute the
+# prompt. Only applies when an embedding API is available (Jaccard has no
+# comparable signal and would false-kill Chinese matches). No hardcoded
+# default — the operator tunes it from observed embed_sim distribution.
+_RECALL_MIN_EMBED_SIM: Optional[float] = None
+_raw_min_sim = os.environ.get("VERMES_RECALL_MIN_SIM", "")
+if _raw_min_sim:
+    try:
+        _RECALL_MIN_EMBED_SIM = float(_raw_min_sim)
+    except ValueError:
+        _RECALL_MIN_EMBED_SIM = None
+
 
 def _resolve_embedding_api() -> tuple[str, str, str]:
     """Resolve embedding API credentials from user's configured provider.
@@ -495,6 +510,7 @@ def _composite_search(
     query: str,
     top_k: int = 5,
     target_filter: Optional[str] = None,
+    min_embed_sim: Optional[float] = None,
 ) -> List[Dict[str, Any]]:
     """Enhanced search with 4-factor composite scoring.
 
@@ -560,6 +576,17 @@ def _composite_search(
         }))
 
     scored.sort(key=lambda x: x[0], reverse=True)
+
+    # Hard similarity floor (opt-in): drop candidates whose semantic cosine
+    # falls below the floor. Only meaningful when embeddings are present —
+    # without them every embed_sim is 0.0 and the floor would wipe everything.
+    if min_embed_sim is not None and has_embedding:
+        return [
+            item
+            for _, item in scored
+            if item.get("embed_sim", 0.0) >= min_embed_sim
+        ][:top_k]
+
     return [item for _, item in scored[:top_k]]
 
 
@@ -611,7 +638,12 @@ def _rerank_by_query_embedding(
         return candidates
 
 
-def rich_search(query: str, top_k: int = 3, rerank: Optional[bool] = None) -> List[Dict[str, Any]]:
+def rich_search(
+    query: str,
+    top_k: int = 3,
+    rerank: Optional[bool] = None,
+    min_embed_sim: Optional[float] = None,
+) -> List[Dict[str, Any]]:
     """Semantic hybrid search — embedding + Jaccard + recency + frequency.
 
     No intent routing, no synonym expansion, no language assumptions.
@@ -622,8 +654,14 @@ def rich_search(query: str, top_k: int = 3, rerank: Optional[bool] = None) -> Li
     Preferred entry point for production. When ``rerank`` is True (or the
     VERMES_RERANK_EMBEDDING env flag is set), results are re-ranked by
     query↔candidate embedding cosine similarity as a semantic boost.
+
+    ``min_embed_sim`` is an opt-in hard similarity floor (see
+    ``_RECALL_MIN_EMBED_SIM``): candidates below it are dropped before
+    truncation. ``None`` (default) reads the env flag; env unset = no floor.
     """
-    results = _composite_search(query, top_k=top_k)
+    if min_embed_sim is None:
+        min_embed_sim = _RECALL_MIN_EMBED_SIM
+    results = _composite_search(query, top_k=top_k, min_embed_sim=min_embed_sim)
     if rerank is None:
         rerank = _EMBEDDING_RERANK_ENABLED
     if rerank:

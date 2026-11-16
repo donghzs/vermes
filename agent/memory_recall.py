@@ -57,6 +57,25 @@ _MAX_RECENT_DOMAINS = 3
 _MAX_EMOTION_SNAPSHOT = 1
 _RECENT_WINDOW_HOURS = 24
 
+# ── Query rewrite (opt-in, takealong from Alma's long-term memory design) ───
+# Alma rewrites the user's natural-language question into a retrieval-friendly
+# short query before semantic recall. Here it is OFF by default: recall runs on
+# every turn, so a per-turn auxiliary LLM call would add latency + cost for
+# every user. Operators who value recall precision over that cost opt in via
+# VERMES_RECALL_QUERY_REWRITE=1. Fail-open: any failure returns the original
+# message unchanged, so the recall path is never broken by a rewrite failure.
+_QUERY_REWRITE_ENABLED = os.environ.get("VERMES_RECALL_QUERY_REWRITE", "").lower() in (
+    "1", "true", "yes",
+)
+
+_QUERY_REWRITE_PROMPT = (
+    "Rewrite the user's message into a short search query for memory retrieval. "
+    "Extract the core entities, topic and intent; drop politeness, filler and "
+    "meta-talk. Output ONLY the rewritten query, no explanation, no quotes. "
+    "Keep it under 160 characters. If the message is already a short keyword "
+    "query, return it unchanged."
+)
+
 # ── Context Richness ─────────────────────────────────────────────────────────
 # Richness thresholds for data-density-driven injection scaling.
 # These are NOT hardcoded "enable after N sessions" rules.
@@ -234,6 +253,43 @@ def _extract_keywords(message: str, max_keywords: int = 5) -> List[str]:
         effective_max = min(25, max(max_keywords, cjk_len))
 
     return sorted_tokens[:effective_max]
+
+
+def rewrite_recall_query(user_message: str, timeout: float = 8.0) -> str:
+    """Rewrite a natural-language question into a short retrieval query.
+
+    Opt-in (see ``_QUERY_REWRITE_ENABLED``). Uses the cheapest/fastest
+    auxiliary model via the shared ``call_llm`` router, so it honours whatever
+    the operator configured under ``auxiliary.query_rewrite``. Fail-open:
+    any exception, timeout, or empty result returns ``user_message`` unchanged
+    — the recall path must never break on a rewrite failure.
+    """
+    if not user_message or not user_message.strip():
+        return user_message
+    try:
+        from agent.auxiliary_client import call_llm
+
+        response = call_llm(
+            task="query_rewrite",
+            messages=[
+                {"role": "system", "content": _QUERY_REWRITE_PROMPT},
+                {"role": "user", "content": user_message[:500]},
+            ],
+            max_tokens=120,
+            temperature=0.3,
+            timeout=timeout,
+        )
+        rewritten = (response.choices[0].message.content or "").strip()
+        rewritten = rewritten.strip('"\'')
+        for prefix in ("查询:", "改写:", "Query:", "Rewrite:"):
+            if rewritten.lower().startswith(prefix.lower()):
+                rewritten = rewritten[len(prefix):].strip()
+        if len(rewritten) > 160:
+            rewritten = rewritten[:157] + "..."
+        return rewritten if rewritten else user_message
+    except Exception as e:
+        logger.debug("memory_recall: query rewrite failed (fail-open): %s", e)
+        return user_message
 
 
 def _query_recent_outcomes(
@@ -513,7 +569,14 @@ def _collect_recall_sections(user_message: str) -> Dict[str, Any]:
     difference from ``recall_context`` is the absence of ``assess_and_record``
     and the richness/depth decoration (not needed by the search hit list).
     """
-    keywords = _extract_keywords(user_message)
+    # Opt-in query rewrite: when enabled, recall searches the rewritten query
+    # (core entities/intent) instead of the raw chat message. Fail-open — the
+    # rewrite helper returns the original message on any failure.
+    search_query = user_message
+    if _QUERY_REWRITE_ENABLED:
+        search_query = rewrite_recall_query(user_message)
+
+    keywords = _extract_keywords(search_query)
 
     result: Dict[str, Any] = {}
 
@@ -595,7 +658,7 @@ def _collect_recall_sections(user_message: str) -> Dict[str, Any]:
     # Source 3: hybrid_retriever rich_search (if embedding API configured)
     try:
         from agent.hybrid_retriever import rich_search as _rich_search
-        embedding_results = _rich_search(user_message, top_k=3)
+        embedding_results = _rich_search(search_query, top_k=3)
         if embedding_results:
             result["embedding_matches"] = embedding_results
     except Exception as e:
