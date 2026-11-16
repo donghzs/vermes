@@ -1,15 +1,18 @@
 <template>
   <!-- 神魔堂 IM 左栏（T1）：联系人 / 群 常驻混合列表 + ⊕ 入口
-       P3：与全局侧栏并排时收窄到 w-56，少占 32px，减轻双左栏横向挤压 -->
-  <aside class="w-56 shrink-0 h-full flex flex-col border-r border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900/60">
+       P3：与全局侧栏并排时收窄到 w-56，少占 32px，减轻双左栏横向挤压。
+       2026-11-11 层级降权：全局侧栏 = 一级导航（有灰底 + 常规分隔线），
+       IM 栏 = 二级列表（与主区同底 + 发丝分隔线），两栏不再读作同级侧栏。
+       只改样式，不动 chat.sidebarOpen 与任何状态逻辑。 -->
+  <aside class="w-56 shrink-0 h-full flex flex-col border-r border-gray-100 dark:border-gray-800 bg-white dark:bg-gray-900">
     <!-- 顶：搜索 + ⊕ -->
-    <div class="p-3 space-y-2 border-b border-gray-200 dark:border-gray-700">
+    <div class="p-3 space-y-2 border-b border-gray-100 dark:border-gray-800">
       <div class="flex items-center gap-2">
         <input
           v-model="q"
           type="search"
           placeholder="搜索联系人 / 群"
-          class="flex-1 px-3 py-1.5 text-sm rounded-lg border border-gray-200 dark:border-gray-600 bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 outline-none focus:ring-2 focus:ring-indigo-400"
+          class="flex-1 px-3 py-1.5 text-sm rounded-lg border border-gray-200 dark:border-gray-600 bg-gray-50 dark:bg-gray-800 text-gray-900 dark:text-gray-100 outline-none focus:ring-2 focus:ring-indigo-400"
         />
         <button
           @click="$emit('create-group')"
@@ -91,7 +94,7 @@
     <!-- 底：用量入口（T7 预留） -->
     <button
       @click="$emit('open-usage')"
-      class="px-4 py-2.5 border-t border-gray-200 dark:border-gray-700 text-left text-xs text-gray-500 hover:text-indigo-500 hover:bg-gray-100 dark:hover:bg-gray-800 transition"
+      class="px-4 py-2.5 border-t border-gray-100 dark:border-gray-800 text-left text-xs text-gray-500 hover:text-indigo-500 hover:bg-gray-50 dark:hover:bg-gray-800 transition"
     >📈 用量与成本</button>
   </aside>
 </template>
