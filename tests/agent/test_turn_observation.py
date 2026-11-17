@@ -282,6 +282,29 @@ def test_emit_turn_metrics_event_records_then_resets(tmp_path):
         assert getattr(a, attr) == 0
 
 
+def test_get_db_follows_current_vermes_home(tmp_path, monkeypatch):
+    """观测必须落到**当前** VERMES_HOME，不能落到模块导入时固化的真实路径。
+
+    回归背景：``vermes_state.DEFAULT_DB_PATH`` 是 import 时求值的常量，
+    ``SessionDB()`` 无参调用永远指向 ``~/.vermes/state.db``。第一版 ``_get_db``
+    正是这样写的，跑一次契约测试就往真实库写了 20 行空 session 记录。
+    """
+    monkeypatch.setattr(obs, "_db_singleton", None, raising=False)
+    try:
+        monkeypatch.setenv("VERMES_HOME", str(tmp_path / "home1"))
+        db1 = obs._get_db(types.SimpleNamespace())
+        assert db1 is not None
+        assert "home1" in str(db1.db_path), "must not fall back to the real ~/.vermes"
+
+        # Switching VERMES_HOME must rebuild, never reuse a stale handle.
+        monkeypatch.setenv("VERMES_HOME", str(tmp_path / "home2"))
+        db2 = obs._get_db(types.SimpleNamespace())
+        assert db2 is not db1
+        assert "home2" in str(db2.db_path)
+    finally:
+        obs._db_singleton = None
+
+
 def test_emit_survives_broken_observation_db(tmp_path):
     """Observation failure must not block Route D counters nor raise."""
     from unittest.mock import MagicMock

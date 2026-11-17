@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import json
 import logging
+from pathlib import Path
 from typing import Any, Iterable, Optional
 
 logger = logging.getLogger(__name__)
@@ -46,7 +47,7 @@ logger = logging.getLogger(__name__)
 # 开关：默认开（这就是「上秤」的目的），可用 VERMES_TURN_OBS=0 关掉。
 _ENV_FLAG = "VERMES_TURN_OBS"
 
-_db_singleton: Any = None
+_db_singleton: Optional[tuple[str, Any]] = None
 
 
 def _obs_enabled() -> bool:
@@ -56,21 +57,32 @@ def _obs_enabled() -> bool:
 
 
 def _get_db(agent: Any) -> Optional[Any]:
-    """优先复用 agent 已有的 SessionDB，否则进程级懒加载一个。"""
+    """优先复用 agent 已有的 SessionDB，否则按**当前** VERMES_HOME 懒加载一个。
+
+    注意：``vermes_state.DEFAULT_DB_PATH`` 是模块导入时就求值的常量，测试里
+    monkeypatch ``VERMES_HOME`` 改不动它。因此这里每次都用 ``get_vermes_home()``
+    重新求路径，并按路径缓存连接 —— 否则观测埋点会把测试数据写进真实的
+    ``~/.vermes/state.db``（2026-11-18 实际发生过：跑一次契约测试就往真实库写了
+    20 行空 session 记录，已清理）。路径变化（如切 profile / 换测试 tmpdir）时
+    重建连接，绝不复用指向旧路径的句柄。
+    """
     db = getattr(agent, "_session_db", None)
     if db is not None:
         return db
     global _db_singleton
-    if _db_singleton is not None:
-        return _db_singleton
     try:
+        from vermes_constants import get_vermes_home
         from vermes_state import SessionDB
 
-        _db_singleton = SessionDB()
+        db_path = str(get_vermes_home() / "state.db")
+        if _db_singleton is not None and _db_singleton[0] == db_path:
+            return _db_singleton[1]
+        fresh = SessionDB(db_path=Path(db_path))
+        _db_singleton = (db_path, fresh)
+        return fresh
     except Exception as exc:  # noqa: BLE001 - 观测失败绝不阻断
         logger.debug("turn_observation: SessionDB unavailable: %s", exc)
-        _db_singleton = None
-    return _db_singleton
+        return None
 
 
 def _json_len(obj: Any) -> int:
