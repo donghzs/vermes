@@ -613,6 +613,45 @@ CREATE TABLE IF NOT EXISTS route_ledger (
 
 CREATE INDEX IF NOT EXISTS idx_route_ledger_session ON route_ledger(session_id, created_at);
 
+-- Harness 观测（2026-11-18 第 0 步）：每回合一行，专供「成本/命中率/preamble 组成/
+-- 工具失败序列」四个量的离线分析。与 route_ledger 职责不同：route_ledger 是 B4
+-- 路由账本（记录「选了什么模型、花了多少」），本表是 harness 观测（记录「preamble
+-- 有多大、cache 命中多少、工具连续失败多长」），故不合并。
+--
+-- 工具失败刻意不落单一判定，只落**三类客观标记**（error_field / nonzero_exit /
+-- empty_output）+ 严格口径下的最长连续 run。原因：2026-11-17 实测中「用 error
+-- 关键字近似失败」会把 {"exit_code":0,"error":null} 与 grep 的 "No matches found
+-- (not an error)" 误判成失败，同一批数据能跑出 run=12 与 run=4 两个结论。落客观
+-- 标记，事后可用任意口径重算，不会被当时的判定逻辑锁死。
+CREATE TABLE IF NOT EXISTS turn_observations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT,
+    source TEXT,
+    model TEXT,
+    turn_number INTEGER,
+    ts REAL NOT NULL,
+    -- preamble 组成（「裁 preamble」那一刀的基线，此前完全无记录）
+    system_prompt_chars INTEGER DEFAULT 0,
+    tool_count INTEGER DEFAULT 0,
+    tool_schema_chars INTEGER DEFAULT 0,
+    -- 本轮 token（turn 内所有 API 调用的增量合计）
+    prompt_tokens INTEGER DEFAULT 0,
+    completion_tokens INTEGER DEFAULT 0,
+    cache_read_tokens INTEGER DEFAULT 0,
+    cache_write_tokens INTEGER DEFAULT 0,
+    api_calls INTEGER DEFAULT 0,
+    -- 本轮工具行为
+    tool_calls INTEGER DEFAULT 0,
+    tool_error_field INTEGER DEFAULT 0,
+    tool_nonzero_exit INTEGER DEFAULT 0,
+    tool_empty_output INTEGER DEFAULT 0,
+    tool_fail_streak_max INTEGER DEFAULT 0,
+    -- 延迟
+    api_latency_ms REAL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_turn_observations_ts ON turn_observations(ts DESC);
+CREATE INDEX IF NOT EXISTS idx_turn_observations_session ON turn_observations(session_id, ts);
+
 CREATE TABLE IF NOT EXISTS cron_notepad (
     job_id          TEXT NOT NULL,
     note_key        TEXT NOT NULL,
@@ -1954,6 +1993,97 @@ class SessionDB:
                     "SELECT * FROM route_ledger ORDER BY id DESC LIMIT ?",
                     (lim,),
                 ).fetchall()
+        out = []
+        for r in rows or []:
+            if hasattr(r, "keys"):
+                out.append({k: r[k] for k in r.keys()})
+            else:
+                out.append(dict(r) if isinstance(r, dict) else r)
+        return out
+
+    # ── Harness 观测（第 0 步埋点）────────────────────────────────────
+
+    def record_turn_observation(
+        self,
+        *,
+        session_id: str = "",
+        source: str = "",
+        model: str = "",
+        turn_number: int = 0,
+        system_prompt_chars: int = 0,
+        tool_count: int = 0,
+        tool_schema_chars: int = 0,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        cache_read_tokens: int = 0,
+        cache_write_tokens: int = 0,
+        api_calls: int = 0,
+        tool_calls: int = 0,
+        tool_error_field: int = 0,
+        tool_nonzero_exit: int = 0,
+        tool_empty_output: int = 0,
+        tool_fail_streak_max: int = 0,
+        api_latency_ms: float = 0,
+    ) -> int:
+        """写入一行 turn 级 harness 观测（第 0 步：只观测、零行为变更）。
+
+        调用方必须把本函数当 best-effort：写观测失败绝不允许影响 turn 完成。
+        """
+        now = time.time()
+        with self._lock:
+            cur = self._conn.execute(
+                """INSERT INTO turn_observations
+                   (session_id, source, model, turn_number, ts,
+                    system_prompt_chars, tool_count, tool_schema_chars,
+                    prompt_tokens, completion_tokens, cache_read_tokens,
+                    cache_write_tokens, api_calls, tool_calls,
+                    tool_error_field, tool_nonzero_exit, tool_empty_output,
+                    tool_fail_streak_max, api_latency_ms)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    session_id or "",
+                    source or "",
+                    model or "",
+                    int(turn_number or 0),
+                    now,
+                    int(system_prompt_chars or 0),
+                    int(tool_count or 0),
+                    int(tool_schema_chars or 0),
+                    int(prompt_tokens or 0),
+                    int(completion_tokens or 0),
+                    int(cache_read_tokens or 0),
+                    int(cache_write_tokens or 0),
+                    int(api_calls or 0),
+                    int(tool_calls or 0),
+                    int(tool_error_field or 0),
+                    int(tool_nonzero_exit or 0),
+                    int(tool_empty_output or 0),
+                    int(tool_fail_streak_max or 0),
+                    float(api_latency_ms or 0),
+                ),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid or 0)
+
+    def list_turn_observations(
+        self, session_id: str = None, limit: int = 200, since_ts: float = None
+    ) -> list:
+        """查询 turn 观测（新→旧）。session_id 为空则全局最近 N 行。"""
+        lim = max(1, min(int(limit or 200), 5000))
+        clauses, params = [], []
+        if session_id:
+            clauses.append("session_id = ?")
+            params.append(session_id)
+        if since_ts:
+            clauses.append("ts >= ?")
+            params.append(float(since_ts))
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.append(lim)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM turn_observations{where} ORDER BY id DESC LIMIT ?",
+                tuple(params),
+            ).fetchall()
         out = []
         for r in rows or []:
             if hasattr(r, "keys"):

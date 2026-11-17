@@ -57,8 +57,27 @@ def emit_turn_metrics_event(
             tool_names_this_turn=_tool_names_this_turn,
             cache_read_tokens=getattr(agent, "_turn_cache_read_tokens", 0),
         ))
+        # ── Step-0 harness observation (2026-11-18) ──
+        # Must run BEFORE the turn counters are reset below, because it reads
+        # the same _turn_* accumulators. Observation only: writes one row to
+        # turn_observations, touches no decision path, never blocks the turn.
+        try:
+            from agent.turn_observation import record_turn_observation
+            record_turn_observation(agent, messages, api_latency_ms=_api_latency)
+        except Exception:
+            pass
         # Consumed for this turn — reset so the next turn starts from zero.
-        agent._turn_cache_read_tokens = 0
+        # Inlined (not via turn_observation) so this reset can NEVER be skipped
+        # by an import failure: clearing per-turn counters is the pre-existing
+        # behaviour and must not become conditional on the observation probe.
+        for _attr in (
+            "_turn_cache_read_tokens",
+            "_turn_prompt_tokens",
+            "_turn_completion_tokens",
+            "_turn_cache_write_tokens",
+            "_turn_api_calls",
+        ):
+            setattr(agent, _attr, 0)
         agent._current_turn_tool_names = _tool_names_this_turn
         agent._last_turn_tool_names = _tool_names_this_turn
         # ── Route D metrics ──

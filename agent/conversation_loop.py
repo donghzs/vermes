@@ -2225,6 +2225,20 @@ def run_conversation(
                         getattr(agent, "_turn_cache_read_tokens", 0)
                         + canonical_usage.cache_read_tokens
                     )
+                    # Turn-level cumulative for the step-0 observation probe
+                    # (agent/turn_observation.py). Consumed and reset at turn end;
+                    # observation only — nothing here feeds a decision.
+                    agent._turn_prompt_tokens = (
+                        getattr(agent, "_turn_prompt_tokens", 0) + prompt_tokens
+                    )
+                    agent._turn_completion_tokens = (
+                        getattr(agent, "_turn_completion_tokens", 0) + completion_tokens
+                    )
+                    agent._turn_cache_write_tokens = (
+                        getattr(agent, "_turn_cache_write_tokens", 0)
+                        + canonical_usage.cache_write_tokens
+                    )
+                    agent._turn_api_calls = getattr(agent, "_turn_api_calls", 0) + 1
                     agent.session_reasoning_tokens += canonical_usage.reasoning_tokens
 
                     # Log API call details for debugging/observability
