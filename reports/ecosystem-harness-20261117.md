@@ -74,13 +74,77 @@
 
 | 步 | 做什么 | 周期 | 验收 | 改不改行为 |
 |---|---|---|---|---|
-| **第 0 步** | 真实调用里记录四个数：每次 preamble tokens / cache 命中 / 连续无用事件（由 agent 自己声明「judged useless」，不是猜 error）/ 每任务成本 | 本周，只观测 | 两周后拿到自己的成本曲线 | 否 |
+| **第 0 步** | 真实调用里记录四个数：preamble 组成 / cache 命中 / 工具失败客观标记 / 每 turn token | 已落地（2026-11-18） | 两周后拿到自己的成本曲线 | 否 |
 | **第 1 步** | 裁 preamble：system prompt + 工具 schema；按 route 分级注入（语音/轻任务只带高频工具）。**不改语义** | 立刻见效 | 首字延迟、每次成本、**做对率不变** | 否（纯瘦身） |
 | **第 2 步** | P0 dead-tool stop gate，**阈值改 3（不是 5）**，触发条件必须是「连续判定无用」 | 周计 | 每任务 token、死工具调用次数 | 是（需签收） |
 | **第 3 步** | P2 组装式能力库：选 2–3 个真实任务族 | 月计 | 任务族成功率（需 P1 撑） | 是 |
 | 贯穿 | P1 最小 eval：4 → 15–20 例 | 与第 0 步同步搭 | 只抓 13 分级效应 | 否 |
 
 **P3 仍否决**：自改 harness + 无 eval = 不可控，违反「行为变更要签收」。
+
+### 5.1 第 0 步落地说明（2026-11-18，commit `095c04fc7e` + `220fe657f5`）
+
+原计划里写的「连续无用事件（由 agent 自己声明 judged useless）」**做不到且不该做**——让 agent 声明要改 system prompt，那就是行为变更，违反第 0 步「只观测」的前提。所以落地口径改为：**落客观标记，判定留给分析侧**。
+
+实现：`turn_observations` 表（`vermes_state.SCHEMA_SQL`，幂等 IF NOT EXISTS）+ `agent/turn_observation.py`，在 `emit_turn_metrics_event` 里、turn 计数器清零**之前**写一行。
+
+家底审计结论（此前重复劳动的教训）：
+
+| 观测量 | 审计前的真实状态 |
+|---|---|
+| token / cache_read | `sessions` 列早就有，历史真值（feishu 8.28M input / 96.35M cache_read），但近 14 天真实会话全 0 |
+| 每 turn token + 粗算成本 | `route_ledger` 表早已存在，有 record/list/端点，但只有 web 路径落账 |
+| **preamble 组成** | **完全无记录** ← 第 1 步唯一的缺口 |
+| 工具失败 | `messages` 表可事后算，但无客观标记落库，口径脆弱 |
+
+本次只补三处真缺口，不重建已有表：
+
+1. **preamble 组成**：`system_prompt_chars` / `tool_count` / `tool_schema_chars`，直接读 `agent._cached_system_prompt` 与 `agent.tools`（当前真正会注入的那份，不重建请求）。
+2. **turn 级 token**：`prompt_tokens` / `completion_tokens` / `cache_read_tokens` / `cache_write_tokens` / `api_calls`，取自 turn 内累计（清零前读取）。
+3. **工具失败客观标记**：`tool_error_field` / `tool_nonzero_exit` / `tool_empty_output` + `tool_fail_streak_max`（严格口径）。**不落「是否失败」的判定**——2026-11-17 的实测里，同一个库用「content 含 error」跑出 run=12、用 exit_code 语义跑出 run=4，落判定就是把当时的错误口径焊死。
+
+开关：`VERMES_TURN_OBS=0` 可关（默认开）。失败一律 fail-open，不阻断 turn。
+
+### 5.2 两周后怎么读这批数据
+
+```sql
+-- ① preamble 基线（第 1 步裁之前的对照）——chars→tokens 按 3.2 粗估
+SELECT source, model, COUNT(*) AS turns,
+       ROUND(AVG(system_prompt_chars))  AS sp_chars,
+       ROUND(AVG(tool_count))           AS tools,
+       ROUND(AVG(tool_schema_chars))    AS schema_chars,
+       ROUND(AVG((system_prompt_chars + tool_schema_chars) / 3.2)) AS est_preamble_tokens
+FROM turn_observations
+WHERE ts > strftime('%s','now','-14 days')
+GROUP BY source, model ORDER BY turns DESC;
+
+-- ② cache 命中率（每 turn 口径，与 sessions 的会话累计互补）
+SELECT source,
+       SUM(prompt_tokens) AS prompt_tok, SUM(cache_read_tokens) AS cache_tok,
+       ROUND(100.0 * SUM(cache_read_tokens) / NULLIF(SUM(prompt_tokens), 0), 1) AS hit_pct
+FROM turn_observations WHERE ts > strftime('%s','now','-14 days') GROUP BY source;
+
+-- ③ 工具失败分布（第 2 步阈值 3 的依据）
+SELECT source,
+       SUM(tool_calls)          AS calls,
+       SUM(tool_error_field)    AS err_field,
+       SUM(tool_nonzero_exit)   AS nonzero_exit,
+       SUM(tool_empty_output)   AS empty_out,
+       MAX(tool_fail_streak_max) AS worst_streak,
+       SUM(tool_fail_streak_max >= 3) AS turns_with_streak3plus
+FROM turn_observations WHERE ts > strftime('%s','now','-14 days') GROUP BY source;
+
+-- ④ 每 turn token（成本代理指标；美元价目表不覆盖 agnes-3.0-flash，别硬算钱）
+SELECT source, ROUND(AVG(prompt_tokens + completion_tokens)) AS tok_per_turn,
+       ROUND(AVG(api_calls), 2) AS api_per_turn, ROUND(AVG(api_latency_ms)) AS avg_latency_ms
+FROM turn_observations WHERE ts > strftime('%s','now','-14 days') GROUP BY source;
+```
+
+读数据时的两条纪律：
+
+- **`estimated_cost_usd` 恒 0 不是 bug**：价目表不覆盖 `agnes-3.0-flash`，`estimate_usage_cost` 返回 `amount=None`。两周内用 tokens/turn 作成本代理，别拿 0 当"免费"。
+- **分辨率有限**：样本量小时只能抓大效应（frontierharness 那篇的教训：447 任务才能分辨 5 分）。两周内不要用这批数据宣称「提升 x%」。
+
 
 ---
 
