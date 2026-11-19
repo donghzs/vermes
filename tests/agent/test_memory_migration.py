@@ -89,14 +89,15 @@ def test_migration_backfills_all_layers(seeded_home):
     summary = migrate_memories_to_fabric(VERMES_home=str(seeded_home), skills=skills)
 
     assert summary["L1_note"] == 2, summary  # MEMORY.md + USER.md
-    assert summary["L2_procedural"] == 1, summary  # injected skill
+    assert summary["L2_procedural"] == 0, summary  # 技能改由注册表注入，不入 memories
     assert summary["L3_episodic"] >= 3, summary  # raw_event + emotion + handoff
     assert summary["L4_reference"] == 1, summary  # one document
 
     # each layer is now searchable through the unified index
     assert recall("MIG_NOTE_XYZ", layer="note")
     assert recall("MIG_USER_XYZ", layer="note")
-    assert recall("MIG_SKILL_XYZ", layer="procedural")
+    # 技能描述不再进 memories（避免污染召回 + 被反思误判重复），故不可召回
+    assert not recall("MIG_SKILL_XYZ", layer="procedural")
     assert recall("MIG_RAW_XYZ", layer="episodic")
     assert recall("MIG_EMO_XYZ", layer="episodic")
     assert recall("MIG_HANDOFF_XYZ", layer="episodic")

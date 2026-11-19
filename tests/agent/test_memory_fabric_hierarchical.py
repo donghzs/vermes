@@ -30,15 +30,25 @@ def VERMES_home(tmp_path, monkeypatch):
 def _seed_all_layers():
     """Index one matching entry in each of L1-L4 under the token MIG_HIER_XYZ."""
     from agent.memory_fabric import (
+        L2_PROCEDURAL,
         L3_EPISODIC,
         L4_REFERENCE,
         index_note,
-        index_skills,
         record,
     )
 
     index_note("memory", "MIG_HIER_XYZ curated note about apples")
-    index_skills([{"name": "apple_skill", "description": "MIG_HIER_XYZ does apple things"}])
+    # 技能描述不再经 index_skills 写入 memories（改由注册表注入），本测试
+    # 验的是「层级排序」，所以直接写一条 L2 行，避免依赖已废弃的写入路径。
+    record(
+        {
+            "source": "recall",
+            "layer": L2_PROCEDURAL,
+            "type": "skill_text",
+            "pointer": "skill#apple",
+            "fts_content": "MIG_HIER_XYZ does apple things",
+        }
+    )
     record(
         {
             "source": "recall",

@@ -104,15 +104,30 @@ def _discover_skills() -> List[Dict[str, Any]]:
 
 
 def _migrate_skills(home: Path, skills: Optional[List[Dict[str, Any]]] = None) -> int:
+    """L2 procedural：技能描述**不再写入** memories（改由 skill 注册表注入）。
+
+    2026-11-19 修正：``index_skills`` 内部已改为"不入库、只返回条数"
+    （见其 docstring：80/85 条 memories 全是 skill 描述，污染召回并被反思
+    系统误 flag）。但本函数仍把返回值当作"已迁移条数"上报，于是摘要宣称
+    迁了 N 条、实际写入 0 行——数字撒谎，调用方与测试都按写入数读。
+    现在如实返回 0。
+
+    ``index_skills`` 仍被调用一次（当前为无副作用空实现），保留这条接缝，
+    将来若恢复入库不必改调用链。
+    """
     if skills is None:
         skills = _discover_skills()
     if not skills:
         return 0
     try:
-        return index_skills(skills)
+        index_skills(skills)
     except Exception as e:
         logger.warning("memory_migration: index_skills failed: %s", e)
-        return 0
+    logger.info(
+        "memory_migration: %d 个技能由 skill 注册表注入上下文，不写入 memories（L2=0）",
+        len(skills),
+    )
+    return 0
 
 
 # ---------------------------------------------------------------------------
