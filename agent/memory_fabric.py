@@ -228,12 +228,25 @@ _FTS_TRIGGER_SQL: Dict[str, str] = {
 }
 
 
+# 每个触发器必须具备的语义标记（缺一即判漂移）。
+# memories_au 是 delete+insert 两段式，old.id 与 new.id 缺一不可。
+_FTS_TRIGGER_REQUIRED_TOKENS: Dict[str, "tuple[str, ...]"] = {
+    "memories_ai": ("new.id",),
+    "memories_ad": ("old.id",),
+    "memories_au": ("old.id", "new.id"),
+}
+
+
 def _fts_trigger_state(c) -> "tuple[List[str], List[str]]":
     """返回 (缺失的触发器, 定义与源码不一致的触发器)。
 
     判据是**语义标记**而非全文比对：外部内容 FTS5 的同步触发器必须引用
     old.id（delete 的 rowid）与 new.id（insert 的 rowid）。少了 old.id 正是
     线上那次事故的形态；字节级比对会被缩进/换行差异误判成漂移。
+
+    注意 ``memories_au`` 是 delete+insert 两段式，**两个 id 都要**：只查
+    old.id 会漏掉「delete 段在、insert 段被删/写错」的残缺触发器——那会让
+    更新后的行永远进不了索引（旧行被删、新行没插），静默漏召回。
     """
     placeholders = ",".join("?" * len(_FTS_TRIGGER_SQL))
     rows = c.execute(
@@ -248,8 +261,8 @@ def _fts_trigger_state(c) -> "tuple[List[str], List[str]]":
         if sql is None:
             missing.append(name)
             continue
-        required = "new.id" if name == "memories_ai" else "old.id"
-        if required not in sql:
+        required = _FTS_TRIGGER_REQUIRED_TOKENS[name]
+        if any(tok not in sql for tok in required):
             mismatched.append(name)
     return missing, mismatched
 
@@ -476,8 +489,18 @@ def _init_db(db_path: Path) -> None:
         conn.commit()
         
         # ── Route E-Reflection R0: 创建 memory_flags 表 ──
-        from agent.memory_reflection import ensure_reflection_schema
-        ensure_reflection_schema(db_path)
+        # 必须兜底：本函数是开库路径，reflect 表建不出来不应让整个记忆库
+        # 打不开（那会连带 L1/L2/L3 全部失效）。降级代价只是 flag 相关能力
+        # 不可用，且下次开库会重试（该段无 marker，天然幂等）。
+        try:
+            from agent.memory_reflection import ensure_reflection_schema
+            ensure_reflection_schema(db_path)
+        except Exception:
+            logger.error(
+                "memory_fabric: memory_flags 表初始化失败，reflection 相关能力降级"
+                "（记忆读写不受影响）",
+                exc_info=True,
+            )
     finally:
         conn.close()
 

@@ -64,6 +64,7 @@ def test_fresh_db_triggers_have_rowid(tmp_path):
             ("memories_ai", "new.id"),
             ("memories_ad", "old.id"),
             ("memories_au", "old.id"),
+            ("memories_au", "new.id"),
         ):
             sql = _trigger_sql(con, name)
             assert sql, f"{name} 未创建"
@@ -214,5 +215,75 @@ def test_migration_failure_does_not_block_open(tmp_path):
         assert con.execute(
             "SELECT COUNT(*) FROM sqlite_master WHERE name='memory_flags'"
         ).fetchone()[0] == 1
+    finally:
+        con.close()
+
+
+# ── 6. memories_au 缺 new.id 的残缺触发器也必须判漂移 ────────────────────
+
+AU_MISSING_INSERT = (
+    "CREATE TRIGGER memories_au AFTER UPDATE ON memories BEGIN "
+    "INSERT INTO memories_fts(memories_fts, rowid, fts_content) "
+    "VALUES('delete', old.id, old.fts_content); END"
+)
+
+
+def test_au_missing_new_id_is_detected_as_drift(tmp_path):
+    """2026-11-20 审计 P2：只查 old.id 看不出「delete 段在、insert 段没了」。
+
+    这种残缺触发器更新时删掉旧行却不插新行 → 该行永久退出索引、静默漏召回，
+    比整条触发器缺失更难发现。
+    """
+    from agent import memory_fabric as mf
+
+    db = tmp_path / "memory_index.db"
+    mf._init_db(db)
+
+    con = sqlite3.connect(db)
+    try:
+        _break_trigger(con, "memories_au", AU_MISSING_INSERT)
+        _insert(con, "p6", "driftprobe")
+        _missing, mismatched = mf._fts_trigger_state(con.cursor())
+        assert "memories_au" in mismatched, "缺 new.id 应判为漂移"
+    finally:
+        con.close()
+
+    mf._init_db(db)  # 自愈
+
+    con = sqlite3.connect(db)
+    try:
+        sql = _trigger_sql(con, "memories_au")
+        assert "old.id" in sql and "new.id" in sql, sql
+        # 修好后更新必须仍然可召回（旧行删掉、新行插入）
+        con.execute("UPDATE memories SET fts_content='rotatedvalue' WHERE pointer='p6'")
+        con.commit()
+        hits = con.execute(
+            "SELECT COUNT(*) FROM memories_fts WHERE memories_fts MATCH 'rotatedvalue'"
+        ).fetchone()[0]
+        assert hits == 1, "更新后的内容必须进索引"
+    finally:
+        con.close()
+
+
+# ── 7. reflection schema 建失败不得阻断开库 ──────────────────────────────
+
+def test_reflection_schema_failure_does_not_block_open(tmp_path, monkeypatch):
+    """审计 P2：ensure_reflection_schema 无兜底时，开库仍可被它拖崩。"""
+    from agent import memory_fabric as mf
+    import agent.memory_reflection as mr
+
+    def _boom(*_a, **_kw):
+        raise sqlite3.OperationalError("simulated reflection schema failure")
+
+    monkeypatch.setattr(mr, "ensure_reflection_schema", _boom)
+
+    db = tmp_path / "memory_index.db"
+    mf._init_db(db)  # 不得抛
+
+    con = sqlite3.connect(db)
+    try:
+        assert con.execute(
+            "SELECT COUNT(*) FROM memories"
+        ).fetchone()[0] == 0
     finally:
         con.close()
