@@ -1409,7 +1409,75 @@ class SessionDB:
                     else:
                         raise
 
+        # FTS 索引自愈（见 _heal_corrupt_fts 说明）
+        if self._fts_enabled:
+            self._heal_corrupt_fts(cursor)
+
         self._conn.commit()
+
+    def _heal_corrupt_fts(self, cursor) -> None:
+        """检测并修复被中途打断的 FTS 重建留下的 malformed 索引。
+
+        2026-11-19 事故：v11 迁移用 ``executescript`` 重建索引，而
+        executescript 每条语句独立提交、**不可回滚**。进程若在回填中途被杀，
+        就会留下 ``malformed inverted index for FTS5 table
+        main.messages_fts_trigram`` 这种半成品索引：写入照常成功，查询静默
+        少行（CJK 检索直接废掉），没有任何报错。实测线上库已处于该状态，
+        从 11-18 起无人发现。
+
+        修法：开库跑一次 ``PRAGMA integrity_check``（7k 行库约 0.3s），
+        只针对"FTS 倒排索引损坏"这一种问题，从 ``messages``（唯一真源）
+        整表重建对应 FTS 表。其它 corruption 一律不碰——那是另一类问题，
+        盲修会把数据修没。
+        """
+        try:
+            rows = cursor.execute("PRAGMA integrity_check").fetchall()
+        except sqlite3.OperationalError:
+            logger.debug("FTS integrity_check skipped for %s", self.db_path, exc_info=True)
+            return
+        # 只认 FTS5 倒排索引损坏的报文族（实测两种形态）：
+        #   · malformed inverted index for FTS5 table main.messages_fts_trigram
+        #   · fts5: corruption found reading blob 10 from table "messages_fts_trigram"
+        # 其它 corruption（如 row missing from index）一律不碰：盲修会把数据修没。
+        problems = []
+        for row in rows:
+            text = row[0] if row else ""
+            if not isinstance(text, str):
+                continue
+            lowered = text.lower()
+            if "fts5" in lowered or "malformed inverted index" in lowered:
+                problems.append(text)
+        if not problems:
+            return
+        for table, ddl in (
+            ("messages_fts", FTS_SQL),
+            ("messages_fts_trigram", FTS_TRIGRAM_SQL),
+        ):
+            # 必须整词匹配：messages_fts 是 messages_fts_trigram 的前缀，
+            # 用子串匹配会把 trigram 的损坏误判成两张表都坏了，白重建一遍
+            # messages_fts（实测踩到过）。`(?![\w])` 挡住前缀误命中。
+            pattern = re.compile(rf"(?<![\w]){re.escape(table)}(?![\w])", re.IGNORECASE)
+            detail = next((p for p in problems if pattern.search(p)), None)
+            if detail is None:
+                continue
+            logger.warning(
+                "检测到 %s 索引损坏（%s），正在从 messages 重建…", table, detail
+            )
+            try:
+                cursor.execute(f"DROP TABLE IF EXISTS {table}")
+                cursor.executescript(ddl)
+                cursor.execute(
+                    f"INSERT INTO {table}(rowid, content) SELECT id, "
+                    "COALESCE(content, '') || ' ' || COALESCE(tool_name, '') || ' ' || "
+                    "COALESCE(tool_calls, '') FROM messages"
+                )
+                logger.warning(
+                    "%s 索引重建完成（%d 行），全文/CJK 检索恢复", table, cursor.rowcount
+                )
+            except sqlite3.Error:
+                logger.error(
+                    "重建 %s 失败，该索引的检索能力将持续退化", table, exc_info=True
+                )
 
     # =========================================================================
     # Session lifecycle
