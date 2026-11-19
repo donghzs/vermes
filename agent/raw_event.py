@@ -232,13 +232,23 @@ def ensure_raw_events_table(conn: sqlite3.Connection) -> None:
     # Compatibility view: maps raw_events → outcomes schema
     # domain/error_type are '' (legacy code never populated them meaningfully)
     # role is 'default' (roles table rarely exists, detect_role always returned 'default')
-    #
-    # DROP+CREATE (not IF NOT EXISTS):存量库的旧视图定义不会被 IF NOT EXISTS 更新,
-    # 必须显式 DROP 才能把 __verified__/__self_validation__ 过滤写进去。
-    # 幂等:DROP IF EXISTS 对全新库无副作用。
-    conn.execute("DROP VIEW IF EXISTS v_outcomes")
-    conn.execute(
-        """CREATE VIEW v_outcomes AS
+    _ensure_outcomes_view(conn)
+    conn.commit()
+
+
+# ── v_outcomes 视图 ───────────────────────────────────────────────────────
+# 定义变更（2026-11 加了 __verified__/__self_validation__ 过滤）必须
+# 让存量库跟着变，所以不能用 CREATE VIEW IF NOT EXISTS。
+#
+# 但**不能**无条件 DROP+CREATE（原实现）：ensure_raw_events_table 会被
+# 任意 raw_event 写入路径调用，多线程/多进程并发时 A 的 CREATE 会撞上
+# B 的 DROP/CREATE 交错，抛 `view v_outcomes already exists`——而
+# _write_raw_event_to_db 把它吞成 DEBUG，等于进化数据静默丢失。
+# （2026-11-19 实测：errors 日志 11-03 / 11-17 / 11-18 / 11-19 持续出现。）
+#
+# 现在：先比对定义，一致则直接返回（热路径只多一条 sqlite_master 查询）；
+# 不一致才重建，且把并发下的 "already exists" 视为「别人刚建好」而放行。
+_OUTCOMES_VIEW_SQL = """CREATE VIEW v_outcomes AS
            SELECT
              id,
              timestamp,
@@ -255,8 +265,26 @@ def ensure_raw_events_table(conn: sqlite3.Connection) -> None:
              CASE WHEN agent_id IS NULL THEN 'default' ELSE agent_id END AS role
            FROM raw_events
            WHERE tool_name NOT IN ('__verified__', '__self_validation__')"""
-    )
-    conn.commit()
+
+# 定义漂移判据：过滤子句是本次要保证的不变量
+_OUTCOMES_VIEW_MARKERS = ("__verified__", "__self_validation__")
+
+
+def _ensure_outcomes_view(conn: sqlite3.Connection) -> None:
+    """确保 v_outcomes 视图与源码定义一致（幂等 + 并发安全）。"""
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='view' AND name='v_outcomes'"
+    ).fetchone()
+    if row and row[0] and all(m in row[0] for m in _OUTCOMES_VIEW_MARKERS):
+        return
+    try:
+        conn.execute("DROP VIEW IF EXISTS v_outcomes")
+        conn.execute(_OUTCOMES_VIEW_SQL)
+    except sqlite3.OperationalError as exc:
+        # 并发下另一路径已完成 DROP+CREATE，本路径的 CREATE 撞名属正常
+        if "already exists" not in str(exc).lower():
+            raise
+        logger.debug("v_outcomes 已被并发路径重建，跳过")
 
 
 # ── Write ────────────────────────────────────────────────────────────────────
