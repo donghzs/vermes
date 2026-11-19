@@ -44,13 +44,15 @@ def test_extract_ip_rejects_octet_over_255():
 
 # ── API Key：中英双用例 ───────────────────────────────────────────────────
 
-def test_api_key_not_extracted_by_default():
+def test_api_key_not_extracted_by_default(monkeypatch):
     """默认不把自动识别到的凭据写进 L1（2026-11-19 起）。
 
     理由：自动抽取的 key 会进召回语料、随 prompt 发给模型供应商，
     用户并未显式要求持久化。需要记住时走显式 /remember。
     """
-    from agent.l1_extractor import extract_facts
+    from agent.l1_extractor import extract_facts, EXTRACT_CREDENTIALS_ENV
+
+    monkeypatch.delenv(EXTRACT_CREDENTIALS_ENV, raising=False)
 
     f_en = extract_facts("use sk-abc123DEF456-ghi789JKL012 for openai")
     assert not any(f.kind == "api_key" for f in f_en), "默认不应自动抽取 API Key"
@@ -63,6 +65,7 @@ def test_extract_api_key_when_enabled(monkeypatch):
     """EXTRACT_CREDENTIALS=True 时恢复原始抽取行为（中英双用例）。"""
     from agent import l1_extractor
 
+    monkeypatch.delenv(l1_extractor.EXTRACT_CREDENTIALS_ENV, raising=False)
     monkeypatch.setattr(l1_extractor, "EXTRACT_CREDENTIALS", True)
 
     f_en = l1_extractor.extract_facts("use sk-abc123DEF456-ghi789JKL012 for openai")
@@ -73,6 +76,32 @@ def test_extract_api_key_when_enabled(monkeypatch):
     f_zh = l1_extractor.extract_facts("我的 token 是 abcdefghijklmnopqrstuvwxyz123456 请保存")
     keys_zh = [f.value for f in f_zh if f.kind == "api_key"]
     assert "abcdefghijklmnopqrstuvwxyz123456" in keys_zh, "中文语境的 32+ 位 Key 应被抽到"
+
+
+def test_api_key_env_switch_overrides_default(monkeypatch):
+    """2026-11-20 审计：没有运行期开关时「临时恢复」= 改源码重新打包。
+
+    现补 VERMES_EXTRACT_CREDENTIALS 环境变量入口，且优先于模块常量。
+    """
+    from agent import l1_extractor
+
+    # 常量仍为 False，仅靠 env 打开
+    monkeypatch.setattr(l1_extractor, "EXTRACT_CREDENTIALS", False)
+    for truthy in ("1", "true", "YES", "on"):
+        monkeypatch.setenv(l1_extractor.EXTRACT_CREDENTIALS_ENV, truthy)
+        assert l1_extractor.extract_credentials_enabled() is True, truthy
+        keys = [
+            f.value
+            for f in l1_extractor.extract_facts("use sk-abc123DEF456-ghi789JKL012 for openai")
+            if f.kind == "api_key"
+        ]
+        assert "sk-abc123DEF456-ghi789JKL012" in keys, f"env={truthy} 应开启抽取"
+
+    # 关闭方向：常量 True 但 env 显式 0 → 以 env 为准
+    monkeypatch.setattr(l1_extractor, "EXTRACT_CREDENTIALS", True)
+    for falsy in ("0", "false", "off"):
+        monkeypatch.setenv(l1_extractor.EXTRACT_CREDENTIALS_ENV, falsy)
+        assert l1_extractor.extract_credentials_enabled() is False, falsy
 
 
 # ── 密码：脱敏（中英双用例，断言不落明文）─────────────────────────────────

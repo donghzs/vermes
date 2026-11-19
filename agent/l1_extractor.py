@@ -22,6 +22,7 @@
 
 import hashlib
 import logging
+import os
 import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
@@ -43,6 +44,19 @@ MASK_PASSWORDS: bool = True
 # 需要让 Vermes 记住某个 key 时用显式 /remember（走 note 层，不受此开关影响）。
 # 置 True 可恢复 P3-⑪ 原始行为（保留原值以便复用）。
 EXTRACT_CREDENTIALS: bool = False
+
+# 运行期开关的环境变量名。2026-11-20 审计指出：原先只有模块常量一条路，
+# 「临时恢复」等于改源码重新打包，代价与收益不成比例。故补此入口——
+# 环境变量优先于常量默认值，二者都只影响「自动抽取」，显式 /remember 不受限。
+EXTRACT_CREDENTIALS_ENV = "VERMES_EXTRACT_CREDENTIALS"
+
+
+def extract_credentials_enabled() -> bool:
+    """是否自动抽取 API Key 落库（env 优先，缺省取模块常量）。"""
+    raw = os.environ.get(EXTRACT_CREDENTIALS_ENV)
+    if raw is None:
+        return EXTRACT_CREDENTIALS
+    return raw.strip().lower() in ("1", "true", "yes", "on")
 
 # 每条事实在 memories 表的 source（与手动 note 区分，便于检索/清理）
 L1_AUTO_SOURCE = "l1_auto"
@@ -204,7 +218,7 @@ def extract_facts(text: str) -> List[L1Fact]:
         ))
 
     # 2) API Key —— 默认关闭自动落库（见 EXTRACT_CREDENTIALS 说明）
-    if EXTRACT_CREDENTIALS:
+    if extract_credentials_enabled():
         for rx in _API_KEY_RES:
             for m in rx.finditer(text):
                 val = m.group(1) if m.groups() and m.group(1) else m.group(0)
