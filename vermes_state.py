@@ -861,6 +861,139 @@ END;
 """
 
 
+# ── FTS5 探测/自愈共用的报文分类 ────────────────────────────────────────
+#
+# 2026-11-20 审计实证：损坏形态决定异常类型，且跨 SQLite 版本不稳定——
+#   清空 shadow 索引表  → OperationalError: fts5: corruption found reading blob
+#   删 _idx            → OperationalError: malformed inverted index for ...
+#   删 _config         → OperationalError: vtable constructor failed: <table>
+#   清空 _config       → OperationalError: invalid fts5 file format (...)
+#   3.45.1 上同样构造 → DatabaseError（父类，窄捕获必漏）
+# 所以**不能用异常类型做判据**，只能认报文族。另注意 Python 的异常继承是
+# OperationalError ⊂ DatabaseError（审计原话把父子关系说反了），故一律按
+# DatabaseError 捕获。
+_FTS_CORRUPT_MARKERS = (
+    "malformed inverted index",
+    "vtable constructor failed",
+    "invalid fts5 file format",
+    "fts5: corruption",
+)
+
+
+def _fts_probe_verdict(exc: BaseException) -> str:
+    """把 FTS 探测异常分成 missing / corrupt / fatal 三档。
+
+    missing → 表没建过，走建表分支；
+    corrupt → 索引或 shadow 表已坏，**必须交给自愈**，绝不能往上抛
+              （抛出去就等于自愈永不执行，与 memory_fabric 那次
+              「探测先于修复」的自我锁死同构）；
+    fatal   → 其它（磁盘 IO 等），照旧上抛，不假装能修。
+    """
+    msg = str(exc).lower()
+    if "no such table" in msg:
+        return "missing"
+    if any(marker in msg for marker in _FTS_CORRUPT_MARKERS):
+        return "corrupt"
+    return "fatal"
+
+
+# 重建标记：重建过程跨越 DROP / CREATE / 回填三条独立提交（executescript
+# 隐式提交、不可回滚），进程若被杀会留下「结构完好但空」的索引——
+# integrity_check 对空索引一律报 ok，靠它永远发现不了，CJK 检索就此静默失效。
+# 标记必须在 DROP 之前落盘，成功回填后才清除。
+_FTS_HEAL_MARKER = "fts_heal_pending"
+
+
+def _fts_pending_tables(cursor) -> set:
+    row = cursor.execute(
+        "SELECT value FROM state_meta WHERE key = ?", (_FTS_HEAL_MARKER,)
+    ).fetchone()
+    if row is None:
+        return set()
+    raw = row["value"] if isinstance(row, sqlite3.Row) else row[0]
+    return {t.strip() for t in (raw or "").split(",") if t.strip()}
+
+
+def _fts_set_pending(cursor, tables) -> None:
+    if tables:
+        cursor.execute(
+            "INSERT INTO state_meta (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (_FTS_HEAL_MARKER, ",".join(sorted(tables))),
+        )
+    else:
+        cursor.execute("DELETE FROM state_meta WHERE key = ?", (_FTS_HEAL_MARKER,))
+
+
+# FTS5 虚拟表在磁盘上的影子表后缀（xCreate 默认全套）
+_FTS_SHADOW_SUFFIXES = ("data", "idx", "content", "docsize", "config")
+
+
+def _force_drop_fts_table(cursor, table: str) -> None:
+    """删除一张可能已「打不开」的 FTS5 虚拟表。
+
+    2026-11-20 实测：shadow 元数据表缺失/被清空时，``SELECT ... LIMIT 0``
+    与 ``PRAGMA integrity_check`` 都抛 ``vtable constructor failed``，而
+    **``DROP TABLE`` 同样抛**——xDestroy 也要先 xConnect 成功。于是「重建
+    索引」这条路被自己堵死：表删不掉，CREATE 也无从谈起。
+
+    兜底走 SQLite 官方 recovery 路径：``PRAGMA writable_schema=ON`` 后只摘
+    虚拟表这一条 sqlite_master 记录（虚拟表 rootpage=0，摘它不产生孤儿页），
+    再 RESET 让 schema 缓存失效。**shadow 表绝不摘记录**——它们是普通表，
+    有真实页链，摘记录会让整片页变成 "never used" 孤儿页，``integrity_check``
+    从此长期报错（实测 135MB 库出现 100+ 条）。改为正常 DROP，页回到
+    freelist，可被后续写入复用。
+
+    只动 FTS 表的 schema，不碰 messages（唯一真源）与任何用户数据。
+    """
+    dropped = True
+    try:
+        cursor.execute(f"DROP TABLE IF EXISTS {table}")
+    except sqlite3.DatabaseError:
+        dropped = False
+        logger.info("%s 无法 DROP（虚拟表 xConnect 失败），改用 schema 摘除", table)
+
+    if not dropped:
+        cursor.execute("PRAGMA writable_schema=ON")
+        try:
+            cursor.execute("DELETE FROM sqlite_master WHERE name = ?", (table,))
+        finally:
+            cursor.execute("PRAGMA writable_schema=OFF")
+        # RESET 让当前连接的 schema 缓存重新加载（SQLite 3.36+）。
+        # 老版本不支持时会报错，此时交给上层按「重建失败」处理：标记保留，
+        # 下次开库（新连接，缓存本身是干净的）重试。
+        cursor.execute("PRAGMA writable_schema=RESET")
+
+    # 无论走哪条路径都清一遍 shadow 表：
+    #   · 正常 DROP 已连带删除，这里是 no-op；
+    #   · schema 摘除路径下必须显式删，否则页成孤儿；
+    #   · 上一轮「摘了表条目但没删 shadow」的残留也由这里兜住，
+    #     否则后续 CREATE VIRTUAL TABLE 会撞 "table ... already exists"。
+    for suffix in _FTS_SHADOW_SUFFIXES:
+        shadow = f"{table}_{suffix}"
+        try:
+            cursor.execute(f"DROP TABLE IF EXISTS {shadow}")
+        except sqlite3.DatabaseError:
+            logger.debug("shadow 表 %s 删除失败（忽略）", shadow, exc_info=True)
+
+
+def _create_fts_table(cursor, table: str, ddl: str) -> None:
+    """建 FTS 表；撞上 shadow 表残留时先清干净再建。
+
+    残留成因：上一轮 schema 摘除走到一半被进程杀掉——虚拟表条目已删、
+    shadow 表还在。此时 ``CREATE VIRTUAL TABLE`` 报
+    ``table ..._data already exists``，若直接上抛，开库永远起不来。
+    """
+    try:
+        cursor.executescript(ddl)
+    except sqlite3.DatabaseError as exc:
+        if "already exists" not in str(exc).lower():
+            raise
+        logger.info("%s 存在 shadow 表残留，清理后重建", table)
+        _force_drop_fts_table(cursor, table)
+        cursor.executescript(ddl)
+
+
 class SessionDB:
     """
     SQLite-backed session storage with FTS5 search.
@@ -1357,31 +1490,42 @@ class SessionDB:
             pass  # Index already exists
 
         # FTS5 setup (separate because CREATE VIRTUAL TABLE can't be in executescript with IF NOT EXISTS reliably)
+        probed_corrupt: List[str] = []
         try:
             cursor.execute("SELECT * FROM messages_fts LIMIT 0")
             self._fts_enabled = True
-        except sqlite3.OperationalError as exc:
-            if "no such table" not in str(exc).lower():
-                raise
-            try:
-                cursor.executescript(FTS_SQL)
-                self._fts_enabled = True
-            except sqlite3.OperationalError as fts_exc:
-                err = str(fts_exc).lower()
-                if "fts5" not in err and "no such module" not in err:
-                    raise
-                self._fts_enabled = False
+        except sqlite3.DatabaseError as exc:
+            verdict = _fts_probe_verdict(exc)
+            if verdict == "corrupt":
+                # 表打不开 ≠ 没建过。这里绝不能 raise：_heal_corrupt_fts 在下面
+                # 才执行，抛出去等于自愈永不执行。
                 logger.warning(
-                    "SQLite FTS5 unavailable for %s; full-text session search "
-                    "disabled. This usually means Vermes is running on an "
-                    "unsupported install (e.g. a pip-installed or pip-managed "
-                    "Python whose bundled SQLite lacks FTS5) rather than a "
-                    "mainline install. Some features may be missing or behave "
-                    "differently. Install the supported way: "
-                    "https://donghzs.github.io/vermes (underlying error: %s)",
-                    self.db_path,
-                    fts_exc,
+                    "messages_fts 开库探测失败（%s），交由自愈重建索引", exc
                 )
+                probed_corrupt.append("messages_fts")
+                self._fts_enabled = True
+            elif verdict == "missing":
+                try:
+                    _create_fts_table(cursor, "messages_fts", FTS_SQL)
+                    self._fts_enabled = True
+                except sqlite3.DatabaseError as fts_exc:
+                    err = str(fts_exc).lower()
+                    if "fts5" not in err and "no such module" not in err:
+                        raise
+                    self._fts_enabled = False
+                    logger.warning(
+                        "SQLite FTS5 unavailable for %s; full-text session search "
+                        "disabled. This usually means Vermes is running on an "
+                        "unsupported install (e.g. a pip-installed or pip-managed "
+                        "Python whose bundled SQLite lacks FTS5) rather than a "
+                        "mainline install. Some features may be missing or behave "
+                        "differently. Install the supported way: "
+                        "https://donghzs.github.io/vermes (underlying error: %s)",
+                        self.db_path,
+                        fts_exc,
+                    )
+            else:
+                raise
 
         # Trigram FTS5 for CJK/substring search
         # Only create if base FTS5 is available; some SQLite builds have FTS5
@@ -1389,94 +1533,187 @@ class SessionDB:
         if self._fts_enabled:
             try:
                 cursor.execute("SELECT * FROM messages_fts_trigram LIMIT 0")
-            except sqlite3.OperationalError as exc:
-                if "no such table" not in str(exc).lower():
+            except sqlite3.DatabaseError as exc:
+                verdict = _fts_probe_verdict(exc)
+                if verdict == "corrupt":
+                    logger.warning(
+                        "messages_fts_trigram 开库探测失败（%s），交由自愈重建索引", exc
+                    )
+                    probed_corrupt.append("messages_fts_trigram")
+                elif verdict == "missing":
+                    try:
+                        _create_fts_table(cursor, "messages_fts_trigram", FTS_TRIGRAM_SQL)
+                    except sqlite3.DatabaseError as fts_exc:
+                        err = str(fts_exc).lower()
+                        # trigram tokenizer missing → base FTS5 still works, just no CJK
+                        if "no such tokenizer" in err:
+                            logger.info(
+                                "Trigram tokenizer unavailable for %s; "
+                                "CJK substring search falls back to LIKE.",
+                                self.db_path,
+                            )
+                        elif "fts5" in err or "no such module" in err:
+                            # Same FTS5-unavailable cause already warned about above
+                            pass
+                        else:
+                            raise
+                else:
                     raise
-                try:
-                    cursor.executescript(FTS_TRIGRAM_SQL)
-                except sqlite3.OperationalError as fts_exc:
-                    err = str(fts_exc).lower()
-                    # trigram tokenizer missing → base FTS5 still works, just no CJK
-                    if "no such tokenizer" in err:
-                        logger.info(
-                            "Trigram tokenizer unavailable for %s; "
-                            "CJK substring search falls back to LIKE.",
-                            self.db_path,
-                        )
-                    elif "fts5" in err or "no such module" in err:
-                        # Same FTS5-unavailable cause already warned about above
-                        pass
-                    else:
-                        raise
 
         # FTS 索引自愈（见 _heal_corrupt_fts 说明）
         if self._fts_enabled:
-            self._heal_corrupt_fts(cursor)
+            self._heal_corrupt_fts(cursor, probed_corrupt=probed_corrupt)
 
         self._conn.commit()
 
-    def _heal_corrupt_fts(self, cursor) -> None:
-        """检测并修复被中途打断的 FTS 重建留下的 malformed 索引。
+    def _heal_corrupt_fts(self, cursor, probed_corrupt=()) -> None:
+        """检测并修复被中途打断的 FTS 重建留下的坏索引。
 
         2026-11-19 事故：v11 迁移用 ``executescript`` 重建索引，而
         executescript 每条语句独立提交、**不可回滚**。进程若在回填中途被杀，
         就会留下 ``malformed inverted index for FTS5 table
         main.messages_fts_trigram`` 这种半成品索引：写入照常成功，查询静默
-        少行（CJK 检索直接废掉），没有任何报错。实测线上库已处于该状态，
-        从 11-18 起无人发现。
+        少行（CJK 检索直接废掉），没有任何报错。
 
-        修法：开库跑一次 ``PRAGMA integrity_check``（7k 行库约 0.3s），
-        只针对"FTS 倒排索引损坏"这一种问题，从 ``messages``（唯一真源）
-        整表重建对应 FTS 表。其它 corruption 一律不碰——那是另一类问题，
-        盲修会把数据修没。
+        2026-11-20 审计补充三条（均在本函数内落修）：
+
+        ① **探测不能挡住修复**。开库时 ``SELECT ... LIMIT 0`` 对「shadow 表
+           缺失 / 文件格式坏」的库会抛异常，若在那里 re-raise，本函数永远
+           执行不到——与 memory_fabric 那次「探测先于修复」的自我锁死同构。
+           现由调用方把异常分类后传入 ``probed_corrupt``。
+        ② **integrity_check 自己也可能炸**（同一类损坏），不能只认它的报文。
+        ③ **重建三步非原子**：DROP → executescript（隐式提交）→ 回填，中途
+           被杀会留下「结构完好但空」的索引，而空索引 integrity_check 报 ok，
+           下次开库判定健康、永不重建，CJK 静默失效比原事故更隐蔽。现用
+           ``state_meta`` 标记：DROP 前写、回填校验通过后清；开库时标记仍在
+           即无条件重建。
+
+        只针对 FTS 索引损坏，其它 corruption 一律不碰——盲修会把数据修没。
         """
-        try:
-            rows = cursor.execute("PRAGMA integrity_check").fetchall()
-        except sqlite3.OperationalError:
-            logger.debug("FTS integrity_check skipped for %s", self.db_path, exc_info=True)
-            return
-        # 只认 FTS5 倒排索引损坏的报文族（实测两种形态）：
-        #   · malformed inverted index for FTS5 table main.messages_fts_trigram
-        #   · fts5: corruption found reading blob 10 from table "messages_fts_trigram"
-        # 其它 corruption（如 row missing from index）一律不碰：盲修会把数据修没。
-        problems = []
-        for row in rows:
-            text = row[0] if row else ""
-            if not isinstance(text, str):
-                continue
-            lowered = text.lower()
-            if "fts5" in lowered or "malformed inverted index" in lowered:
-                problems.append(text)
-        if not problems:
-            return
-        for table, ddl in (
+        fts_tables = (
             ("messages_fts", FTS_SQL),
             ("messages_fts_trigram", FTS_TRIGRAM_SQL),
-        ):
-            # 必须整词匹配：messages_fts 是 messages_fts_trigram 的前缀，
-            # 用子串匹配会把 trigram 的损坏误判成两张表都坏了，白重建一遍
-            # messages_fts（实测踩到过）。`(?![\w])` 挡住前缀误命中。
-            pattern = re.compile(rf"(?<![\w]){re.escape(table)}(?![\w])", re.IGNORECASE)
-            detail = next((p for p in problems if pattern.search(p)), None)
+        )
+        damaged: Dict[str, str] = {}
+
+        # ① 上次重建被中途打断（进程被杀）：标记仍在 → 无条件重建。
+        for table in _fts_pending_tables(cursor):
+            if any(table == t for t, _ in fts_tables):
+                damaged.setdefault(table, "上次重建未完成（state_meta 残留标记）")
+
+        # ② 开库探测阶段已确诊的（表打不开）
+        for table in probed_corrupt:
+            damaged.setdefault(table, "开库探测失败")
+
+        # ③ 逐表探测：最直接的「表打不开」判据，不依赖报文带不带表名。
+        #    （形态 vtable constructor failed / invalid fts5 file format）
+        for table, _ddl in fts_tables:
+            if table in damaged:
+                continue
+            try:
+                cursor.execute(f"SELECT rowid FROM {table} LIMIT 1")
+            except sqlite3.DatabaseError as exc:
+                verdict = _fts_probe_verdict(exc)
+                if verdict == "corrupt":
+                    damaged[table] = str(exc)
+                elif verdict == "missing":
+                    damaged[table] = "表不存在"
+                # fatal（磁盘 IO 等）不属于 FTS 能修的范围，不碰
+
+        # ④ 空索引检测：结构完好、integrity_check 报 ok，但里面一行都没有，
+        #    而 messages 有数据——这就是「建了表却没回填」的现场（上一轮被杀、
+        #    shadow 残留清理后重建等）。空索引不会报任何错，只会静默漏召回。
+        has_src = False
+        try:
+            has_src = cursor.execute("SELECT 1 FROM messages LIMIT 1").fetchone() is not None
+        except sqlite3.DatabaseError:
+            logger.debug("messages 可读性检查失败", exc_info=True)
+        if has_src:
+            for table, _ddl in fts_tables:
+                if table in damaged:
+                    continue
+                try:
+                    has_any = cursor.execute(
+                        f"SELECT 1 FROM {table} LIMIT 1"
+                    ).fetchone() is not None
+                except sqlite3.DatabaseError as exc:
+                    if _fts_probe_verdict(exc) == "corrupt":
+                        damaged[table] = str(exc)
+                    continue
+                if not has_any:
+                    damaged[table] = "索引为空但 messages 有数据（未回填）"
+
+        # ⑤ integrity_check 报文族：抓「表能打开但倒排索引坏」。
+        #    实测两种形态：
+        #      · malformed inverted index for FTS5 table main.messages_fts_trigram
+        #      · fts5: corruption found reading blob 10 from table "messages_fts_trigram"
+        if len(damaged) < len(fts_tables):
+            try:
+                rows = cursor.execute("PRAGMA integrity_check").fetchall()
+            except sqlite3.DatabaseError as exc:
+                # integrity_check 自己炸 = 某张 FTS 表 xConnect 失败。
+                # 报文常带表名；不带时已被上面的逐表探测覆盖。
+                text = str(exc)
+                for table, _ddl in fts_tables:
+                    if re.search(rf"(?<![\w]){re.escape(table)}(?![\w])", text, re.IGNORECASE):
+                        damaged.setdefault(table, text)
+                logger.debug("integrity_check 抛错：%s", exc, exc_info=True)
+            else:
+                for row in rows:
+                    text = row[0] if row else ""
+                    if not isinstance(text, str):
+                        continue
+                    lowered = text.lower()
+                    if "fts5" not in lowered and "malformed inverted index" not in lowered:
+                        continue
+                    # 必须整词匹配：messages_fts 是 messages_fts_trigram 的前缀，
+                    # 用子串匹配会把 trigram 的损坏误判成两张表都坏了，白重建一遍
+                    # messages_fts（实测踩到过）。`(?![\w])` 挡住前缀误命中。
+                    for table, _ddl in fts_tables:
+                        pattern = re.compile(
+                            rf"(?<![\w]){re.escape(table)}(?![\w])", re.IGNORECASE
+                        )
+                        if pattern.search(text):
+                            damaged.setdefault(table, text)
+
+        if not damaged:
+            return
+
+        for table, ddl in fts_tables:
+            detail = damaged.get(table)
             if detail is None:
                 continue
             logger.warning(
                 "检测到 %s 索引损坏（%s），正在从 messages 重建…", table, detail
             )
+            pending = _fts_pending_tables(cursor)
+            pending.add(table)
+            # autocommit 模式下立即落盘：必须早于 DROP，否则被杀就无迹可寻
+            _fts_set_pending(cursor, pending)
             try:
-                cursor.execute(f"DROP TABLE IF EXISTS {table}")
+                _force_drop_fts_table(cursor, table)
                 cursor.executescript(ddl)
                 cursor.execute(
                     f"INSERT INTO {table}(rowid, content) SELECT id, "
                     "COALESCE(content, '') || ' ' || COALESCE(tool_name, '') || ' ' || "
                     "COALESCE(tool_calls, '') FROM messages"
                 )
+                expected = cursor.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+                rebuilt = cursor.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                if rebuilt != expected:
+                    raise sqlite3.IntegrityError(
+                        f"回填行数 {rebuilt} != messages {expected}，索引不完整"
+                    )
+                pending.discard(table)
+                _fts_set_pending(cursor, pending)
                 logger.warning(
-                    "%s 索引重建完成（%d 行），全文/CJK 检索恢复", table, cursor.rowcount
+                    "%s 索引重建完成（%d 行），全文/CJK 检索恢复", table, rebuilt
                 )
             except sqlite3.Error:
+                # 标记刻意保留：下次开库据此重试，避免「空索引自称健康 →
+                # 永不重建 → CJK 静默失效」
                 logger.error(
-                    "重建 %s 失败，该索引的检索能力将持续退化", table, exc_info=True
+                    "重建 %s 失败，已保留待修复标记（下次开库重试）", table, exc_info=True
                 )
 
     # =========================================================================

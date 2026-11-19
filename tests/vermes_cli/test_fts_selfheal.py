@@ -29,17 +29,28 @@ def _seed(db) -> None:
 
 
 def _corrupt_trigram(path: Path) -> None:
-    """清空 trigram 的 shadow 表 → 必然产生 malformed inverted index。"""
+    """清空 trigram 的 shadow 表 → 必然产生损坏。
+
+    损坏形态与 SQLite 版本相关（2026-11-20 审计实测）：
+      3.53.x → integrity_check 返回 ``fts5: corruption found reading blob``
+      3.45.x → integrity_check 直接抛 DatabaseError
+    两者都算前置成功，否则测试在旧版本上会以「构造失败」为名假红。
+    """
     con = sqlite3.connect(str(path))
     try:
         con.execute("DELETE FROM messages_fts_trigram_idx")
         con.execute("DELETE FROM messages_fts_trigram_data WHERE id > 1")
         con.commit()
-        rows = [r[0] for r in con.execute("PRAGMA integrity_check").fetchall()]
+        try:
+            rows = [r[0] for r in con.execute("PRAGMA integrity_check").fetchall()]
+        except sqlite3.DatabaseError as exc:
+            rows = [f"raised: {exc}"]
     finally:
         con.close()
     assert any(
-        ("malformed inverted index" in r.lower()) or ("fts5" in r.lower())
+        ("malformed inverted index" in r.lower())
+        or ("fts5" in r.lower())
+        or r.lower().startswith("raised:")
         for r in rows
     ), f"前置条件失败：本该损坏，实际 integrity_check={rows}"
 
@@ -118,6 +129,9 @@ def test_non_fts_corruption_is_left_alone(tmp_path):
         def fetchall(self):
             return list(self)
 
+        def fetchone(self):
+            return self[0] if self else None
+
     class _FakeCursor:
         def __init__(self):
             self.executed = []
@@ -126,7 +140,12 @@ def test_non_fts_corruption_is_left_alone(tmp_path):
             self.executed.append(sql)
             if "integrity_check" in sql:
                 return _Rows([("row 3 missing from index sqlite_autoindex_messages_1",)])
-            raise AssertionError(f"非 FTS 损坏不应触发任何 DDL，实际执行: {sql}")
+            if "state_meta" in sql:
+                return _Rows([])
+            if sql.strip().upper().startswith(("SELECT ROWID FROM MESSAGES_FTS",
+                                               "SELECT 1 FROM MESSAGES")):
+                return _Rows([])
+            raise AssertionError(f"非 FTS 损坏不应触发任何写入，实际执行: {sql}")
 
     db = SessionDB.__new__(SessionDB)
     db.db_path = tmp_path / "state.db"
@@ -134,6 +153,270 @@ def test_non_fts_corruption_is_left_alone(tmp_path):
 
     db._heal_corrupt_fts(cur)
 
-    assert cur.executed == ["PRAGMA integrity_check"], (
-        f"除 integrity_check 外不应执行任何语句，实际 {cur.executed}"
+    writes = [
+        s for s in cur.executed
+        if s.strip().upper().startswith(("DROP", "CREATE", "INSERT", "DELETE", "UPDATE"))
+    ]
+    assert writes == [], f"非 FTS 损坏不应有任何 DDL/DML，实际 {writes}"
+
+
+# ── 2026-11-20 审计 P0：探测语句本身崩掉时，自愈必须仍然可达 ────────────
+#
+# 损坏形态「shadow 元数据表缺失/被清空」会让 `SELECT * FROM <fts> LIMIT 0`
+# 直接抛错（vtable constructor failed / invalid fts5 file format）。旧实现在
+# 该处 re-raise，开库当场崩、_heal_corrupt_fts 永不执行——与 memory_fabric
+# 那次「探测先于修复」的自我锁死同构。
+
+def _drop_shadow(path: Path, virtual_table: str, shadow_suffix: str) -> None:
+    con = sqlite3.connect(str(path))
+    try:
+        con.execute(f"DROP TABLE {virtual_table}_{shadow_suffix}")
+        con.commit()
+    finally:
+        con.close()
+
+
+def test_unopenable_trigram_shadow_is_healed_on_init(tmp_path):
+    from vermes_state import SessionDB
+
+    path = _db(tmp_path)
+    db = SessionDB(db_path=path)
+    _seed(db)
+    db.close()
+
+    _drop_shadow(path, "messages_fts_trigram", "config")
+
+    # 前置条件：此刻探测语句必须抛错（否则本测试测不到 P0 路径）
+    con = sqlite3.connect(str(path))
+    try:
+        with pytest.raises(sqlite3.DatabaseError):
+            con.execute("SELECT * FROM messages_fts_trigram LIMIT 0")
+    finally:
+        con.close()
+
+    db2 = SessionDB(db_path=path)  # 不得抛
+    db2.close()
+
+    con = sqlite3.connect(str(path))
+    try:
+        integrity = [r[0] for r in con.execute("PRAGMA integrity_check").fetchall()]
+        n_msg = con.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        n_tri = con.execute("SELECT COUNT(*) FROM messages_fts_trigram").fetchone()[0]
+        cjk = con.execute(
+            "SELECT COUNT(*) FROM messages_fts_trigram "
+            "WHERE messages_fts_trigram MATCH '记忆系统'"
+        ).fetchone()[0]
+    finally:
+        con.close()
+
+    # shadow 表的 sqlite_master 记录只能通过正常 DROP 清理：直接摘记录会让
+    # 页链变孤儿，integrity_check 长期报 "Page N: never used"。
+    assert integrity == ["ok"], f"自愈后不应留下孤儿页，实际 {integrity[:3]}"
+    assert n_tri == n_msg, f"trigram 应整表回填 {n_msg} 行，实际 {n_tri}"
+    assert cjk >= 1, "重建后中文检索应能命中"
+
+
+def test_unopenable_base_fts_shadow_is_healed_on_init(tmp_path):
+    from vermes_state import SessionDB
+
+    path = _db(tmp_path)
+    db = SessionDB(db_path=path)
+    _seed(db)
+    db.close()
+
+    _drop_shadow(path, "messages_fts", "config")
+
+    db2 = SessionDB(db_path=path)  # 不得抛
+    db2.close()
+
+    con = sqlite3.connect(str(path))
+    try:
+        n_msg = con.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        n_fts = con.execute("SELECT COUNT(*) FROM messages_fts").fetchone()[0]
+        en = con.execute(
+            "SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH 'world'"
+        ).fetchone()[0]
+    finally:
+        con.close()
+
+    assert n_fts == n_msg, f"messages_fts 应整表回填 {n_msg} 行，实际 {n_fts}"
+    assert en >= 1, "重建后英文检索应能命中"
+
+
+# ── 2026-11-20 审计 P1：重建中途被杀后，下次开库必须续修 ─────────────────
+#
+# DROP → executescript（隐式提交）→ 回填 三步非原子。被杀后留下「结构完好
+# 但空」的索引，integrity_check 报 ok，旧实现据此判定健康、永不重建，
+# CJK 检索静默失效——比原事故更隐蔽。
+
+def test_pending_marker_forces_rebuild_of_empty_index(tmp_path):
+    from vermes_state import FTS_TRIGRAM_SQL, SessionDB
+
+    path = _db(tmp_path)
+    db = SessionDB(db_path=path)
+    _seed(db)
+    db.close()
+
+    # 模拟「回填阶段被杀」的残留：索引已重建但为空 + 待修复标记仍在
+    con = sqlite3.connect(str(path))
+    try:
+        con.execute("DROP TABLE messages_fts_trigram")
+        con.executescript(FTS_TRIGRAM_SQL)
+        con.execute(
+            "INSERT OR REPLACE INTO state_meta(key, value) "
+            "VALUES('fts_heal_pending', 'messages_fts_trigram')"
+        )
+        con.commit()
+        # 前置条件：空索引在 integrity_check 眼里是「健康」的
+        health = [r[0] for r in con.execute("PRAGMA integrity_check").fetchall()]
+        assert health == ["ok"], f"前置条件失败：空索引应报 ok，实际 {health}"
+        n_tri = con.execute("SELECT COUNT(*) FROM messages_fts_trigram").fetchone()[0]
+        assert n_tri == 0, f"前置条件失败：索引应为空，实际 {n_tri}"
+    finally:
+        con.close()
+
+    db2 = SessionDB(db_path=path)  # 开库 → 依标记续修
+    db2.close()
+
+    con = sqlite3.connect(str(path))
+    try:
+        n_msg = con.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        n_tri = con.execute("SELECT COUNT(*) FROM messages_fts_trigram").fetchone()[0]
+        pending = con.execute(
+            "SELECT value FROM state_meta WHERE key='fts_heal_pending'"
+        ).fetchone()
+    finally:
+        con.close()
+
+    assert n_tri == n_msg, f"应续修并回填 {n_msg} 行，实际 {n_tri}"
+    assert pending is None, f"修复完成后标记必须清除，实际 {pending}"
+
+
+def test_successful_heal_leaves_no_pending_marker(tmp_path):
+    from vermes_state import SessionDB
+
+    path = _db(tmp_path)
+    db = SessionDB(db_path=path)
+    _seed(db)
+    db.close()
+
+    _corrupt_trigram(path)
+
+    db2 = SessionDB(db_path=path)
+    db2.close()
+
+    con = sqlite3.connect(str(path))
+    try:
+        pending = con.execute(
+            "SELECT value FROM state_meta WHERE key='fts_heal_pending'"
+        ).fetchone()
+    finally:
+        con.close()
+
+    assert pending is None, f"正常自愈后不应留标记，实际 {pending}"
+
+
+# ── 重建失败路径：标记必须留下、行数不符必须算失败 ──────────────────────
+#
+# 这条同时是两处实现细节的齿：
+#   · 若 DROP 前没写标记 → 断言不到 pending，红；
+#   · 若去掉「回填行数 == messages 行数」校验 → 部分回填被当成功、标记被清，红。
+
+class _Rows(list):
+    def fetchall(self):
+        return list(self)
+
+    def fetchone(self):
+        return self[0] if self else None
+
+
+class _PartialBackfillCursor:
+    """模拟「回填只插进去一部分」的现场（不动真实库）。"""
+
+    def __init__(self, messages_count=5, rebuilt_count=3):
+        self.executed = []
+        self.meta = {}
+        self.messages_count = messages_count
+        self.rebuilt_count = rebuilt_count
+
+    def execute(self, sql, params=()):
+        self.executed.append(sql)
+        low = " ".join(sql.split()).lower()
+        params = params or ()
+        if low.startswith("select value from state_meta"):
+            val = self.meta.get(params[0])
+            return _Rows([(val,)] if val is not None else [])
+        if low.startswith("insert into state_meta"):
+            self.meta[params[0]] = params[1]
+            return _Rows([])
+        if low.startswith("delete from state_meta"):
+            self.meta.pop(params[0], None)
+            return _Rows([])
+        if "count(*) from messages_fts" in low:
+            return _Rows([(self.rebuilt_count,)])
+        if "count(*) from messages" in low:
+            return _Rows([(self.messages_count,)])
+        return _Rows([])
+
+    def executescript(self, script):
+        self.executed.append(script)
+
+
+def test_partial_backfill_keeps_pending_marker(tmp_path):
+    from vermes_state import SessionDB
+
+    db = SessionDB.__new__(SessionDB)
+    db.db_path = tmp_path / "state.db"
+    cur = _PartialBackfillCursor(messages_count=5, rebuilt_count=3)
+
+    db._heal_corrupt_fts(cur, probed_corrupt=["messages_fts_trigram"])
+
+    pending = cur.meta.get("fts_heal_pending", "")
+    assert "messages_fts_trigram" in pending, (
+        f"回填不完整时必须保留待修复标记（下次开库重试），实际 {cur.meta}"
     )
+
+
+# ── shadow 表残留：不能把开库卡死在 "already exists" ────────────────────
+#
+# 成因：上一轮 schema 摘除走到一半被杀——虚拟表条目已删、shadow 表还在。
+# 开库探测报 "no such table" → 建表 → 撞 "table ..._data already exists"。
+
+def test_shadow_remnant_does_not_block_open(tmp_path):
+    from vermes_state import SessionDB
+
+    path = _db(tmp_path)
+    db = SessionDB(db_path=path)
+    _seed(db)
+    db.close()
+
+    con = sqlite3.connect(str(path))
+    try:
+        con.execute("PRAGMA writable_schema=ON")
+        con.execute("DELETE FROM sqlite_master WHERE name='messages_fts_trigram'")
+        con.commit()
+        con.execute("PRAGMA writable_schema=OFF")
+        con.commit()
+        shadows = [
+            r[0]
+            for r in con.execute(
+                "SELECT name FROM sqlite_master WHERE name LIKE 'messages_fts_trigram_%'"
+            ).fetchall()
+        ]
+        assert shadows, f"前置条件：shadow 表应残留，实际 {shadows}"
+    finally:
+        con.close()
+
+    db2 = SessionDB(db_path=path)  # 不得抛
+    db2.close()
+
+    con = sqlite3.connect(str(path))
+    try:
+        integrity = [r[0] for r in con.execute("PRAGMA integrity_check").fetchall()]
+        n_msg = con.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        n_tri = con.execute("SELECT COUNT(*) FROM messages_fts_trigram").fetchone()[0]
+    finally:
+        con.close()
+
+    assert integrity == ["ok"], f"不应留下孤儿页，实际 {integrity[:3]}"
+    assert n_tri == n_msg, f"trigram 应回填 {n_msg} 行，实际 {n_tri}"
