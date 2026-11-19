@@ -193,6 +193,106 @@ def _now() -> str:
 _SKILL_DEMOTE_DONE: set = set()  # P0-4 fix: 残留兼容，实际用 DB 持久化
 
 
+# ── FTS 同步触发器 ────────────────────────────────────────────────────────
+# 血泪教训（2026-11-19 线上库实证）：这三个触发器原先用
+# `CREATE TRIGGER IF NOT EXISTS` 创建。IF NOT EXISTS 只在**缺失**时创建，
+# 定义一旦写错就永久留在库里——之后无论升级多少次源码都覆盖不掉它。
+#
+# 线上库因此残废约 50 天：外部内容 FTS5 的 delete 语法少了 old.id
+# （`VALUES('delete', old.fts_content)` → 声明 3 列只给 2 值），任何
+# UPDATE/DELETE 都抛 `2 values for 3 columns`，于是
+#   · memory_flags 的 lifecycle_tag 降权全部失败（354 条排队）
+#   · L1 记忆写入失败但只打 WARNING，memories 表 9-28 后再无新增
+#
+# 现改为：每次开库比对触发器定义，与源码不一致（或缺失）才 DROP+CREATE，
+# 并顺带重建 memories_fts 索引（触发器错时索引必然失同步）。
+# 用"比对"而非"无条件重建"：record() 每次写都会走 _init_db，无条件 DDL
+# 会带来无谓的写锁竞争；比对只多一条 sqlite_master 查询（SQLite 内部
+# 已缓存 schema，代价可忽略）。
+_FTS_TRIGGER_SQL: Dict[str, str] = {
+    "memories_ai": (
+        "CREATE TRIGGER memories_ai AFTER INSERT ON memories BEGIN "
+        "INSERT INTO memories_fts(rowid, fts_content) VALUES (new.id, new.fts_content); END"
+    ),
+    "memories_ad": (
+        "CREATE TRIGGER memories_ad AFTER DELETE ON memories BEGIN "
+        "INSERT INTO memories_fts(memories_fts, rowid, fts_content) "
+        "VALUES('delete', old.id, old.fts_content); END"
+    ),
+    "memories_au": (
+        "CREATE TRIGGER memories_au AFTER UPDATE ON memories BEGIN "
+        "INSERT INTO memories_fts(memories_fts, rowid, fts_content) "
+        "VALUES('delete', old.id, old.fts_content); "
+        "INSERT INTO memories_fts(rowid, fts_content) VALUES (new.id, new.fts_content); END"
+    ),
+}
+
+
+def _fts_trigger_state(c) -> "tuple[List[str], List[str]]":
+    """返回 (缺失的触发器, 定义与源码不一致的触发器)。
+
+    判据是**语义标记**而非全文比对：外部内容 FTS5 的同步触发器必须引用
+    old.id（delete 的 rowid）与 new.id（insert 的 rowid）。少了 old.id 正是
+    线上那次事故的形态；字节级比对会被缩进/换行差异误判成漂移。
+    """
+    placeholders = ",".join("?" * len(_FTS_TRIGGER_SQL))
+    rows = c.execute(
+        f"SELECT name, sql FROM sqlite_master WHERE type='trigger' AND name IN ({placeholders})",
+        list(_FTS_TRIGGER_SQL),
+    ).fetchall()
+    existing = {r[0]: (r[1] or "") for r in rows}
+    missing: List[str] = []
+    mismatched: List[str] = []
+    for name in _FTS_TRIGGER_SQL:
+        sql = existing.get(name)
+        if sql is None:
+            missing.append(name)
+            continue
+        required = "new.id" if name == "memories_ai" else "old.id"
+        if required not in sql:
+            mismatched.append(name)
+    return missing, mismatched
+
+
+def _ensure_fts_triggers(c) -> None:
+    """确保 FTS 同步触发器与源码一致；缺失则补建、漂移则重建并重建索引。"""
+    missing, mismatched = _fts_trigger_state(c)
+    for name in missing + mismatched:
+        try:
+            c.execute(f"DROP TRIGGER IF EXISTS {name}")
+            c.execute(_FTS_TRIGGER_SQL[name])
+        except sqlite3.OperationalError as exc:
+            # 多进程同时启动时可能撞上"别人刚建好"，等价于成功
+            if "already exists" not in str(exc).lower():
+                raise
+    if not mismatched:
+        # 全新库/正常库：补建完成即可，不算异常。
+        # 例外：触发器缺失但表里已有数据——说明曾有一段时间写入没进索引，
+        # 索引必然缺行，需要重建一次。
+        try:
+            has_rows = c.execute("SELECT 1 FROM memories LIMIT 1").fetchone() is not None
+        except sqlite3.Error:
+            has_rows = False
+        if not (missing and has_rows):
+            return
+        logger.info(
+            "memory_fabric: FTS 触发器缺失且表内已有数据，补建并重建 memories_fts 索引"
+        )
+    else:
+        logger.warning(
+            "memory_fabric: FTS 同步触发器定义与源码不一致（疑似手工改库或历史错误版本），"
+            "已重建 %s 并重建 memories_fts 索引",
+            ", ".join(mismatched),
+        )
+    try:
+        c.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
+    except sqlite3.Error:
+        logger.error(
+            "memory_fabric: memories_fts 索引重建失败，召回可能漏行（请人工检查）",
+            exc_info=True,
+        )
+
+
 def _init_db(db_path: Path) -> None:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = _get_conn(str(db_path))
@@ -217,13 +317,37 @@ def _init_db(db_path: Path) -> None:
         # ── 列检查（用于后续幂等迁移）──
         cols = [r[1] for r in c.execute("PRAGMA table_info(memories)").fetchall()]
 
+        # ── FTS 同步表 + 触发器：必须早于任何数据迁移 ──
+        # External-content FTS5 (trigram tokenizer is friendly to CJK + ASCII
+        # substring matching alike).
+        # 顺序是硬约束：错触发器会让下面任意 UPDATE/DELETE 抛
+        # `2 values for 3 columns`。若把触发器修复放到迁移之后，迁移先炸、
+        # 修复永远轮不到——线上事故正是这样自我锁死的。故修复前置。
+        c.execute(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts "
+            "USING fts5(fts_content, content='memories', content_rowid='id', "
+            "tokenize='trigram')"
+        )
+        _ensure_fts_triggers(c)
+
         # ── event_time 列（时序加权用）──
         if "event_time" not in cols:
             c.execute("ALTER TABLE memories ADD COLUMN event_time TEXT")
         # 存量回退：每次 init 都跑（幂等，event_time IS NULL 就填 updated_at）
-        c.execute(
-            "UPDATE memories SET event_time = updated_at WHERE event_time IS NULL"
-        )
+        # 必须独立兜住异常：这条数据迁移从前和建表/建触发器共用一个 try，
+        # 一旦它抛错（触发器残缺时必然抛），后面的触发器、commit、
+        # ensure_reflection_schema 全部被跳过——「开库」变成可失败操作，
+        # 直接瘫痪全部记忆读写。数据迁移失败只该降级，不该阻断开库。
+        try:
+            c.execute(
+                "UPDATE memories SET event_time = updated_at WHERE event_time IS NULL"
+            )
+        except sqlite3.Error:
+            logger.error(
+                "memory_fabric: event_time 存量回填失败，继续开库"
+                "（记忆读写不受影响，仅时序加权退化）",
+                exc_info=True,
+            )
 
         # ── Route E P0: 幂等迁移——存量库加 lifecycle_tag 列 ──
         if "lifecycle_tag" not in cols:
@@ -251,18 +375,26 @@ def _init_db(db_path: Path) -> None:
             "SELECT value FROM schema_meta WHERE key='skill_demote_done'"
         ).fetchone()
         if not row:
-            c.execute(
-                "UPDATE memories SET lifecycle_tag='ephemeral' "
-                "WHERE source='skill' AND lifecycle_tag<>'ephemeral'"
-            )
-            if c.rowcount > 0:
-                logger.info(
-                    "P2-⑧: demoted %d skill memories to lifecycle_tag='ephemeral'",
-                    c.rowcount,
+            # 同 event_time 回填：迁移失败只降级，不阻断开库；且不写标记，
+            # 下次开库自动重试。
+            try:
+                c.execute(
+                    "UPDATE memories SET lifecycle_tag='ephemeral' "
+                    "WHERE source='skill' AND lifecycle_tag<>'ephemeral'"
                 )
-            c.execute(
-                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('skill_demote_done', '1')"
-            )
+                if c.rowcount > 0:
+                    logger.info(
+                        "P2-⑧: demoted %d skill memories to lifecycle_tag='ephemeral'",
+                        c.rowcount,
+                    )
+                c.execute(
+                    "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('skill_demote_done', '1')"
+                )
+            except sqlite3.Error:
+                logger.error(
+                    "memory_fabric: skill 存量降级失败，继续开库（下次重试）",
+                    exc_info=True,
+                )
         _SKILL_DEMOTE_DONE.add(str(db_path))  # 残留兼容
 
         # ── G1 fix: merge 存量清扫（幂等，一次性）──
@@ -340,28 +472,6 @@ def _init_db(db_path: Path) -> None:
         c.execute(
             "CREATE INDEX IF NOT EXISTS idx_memories_ptr "
             "ON memories(source, pointer, scope)"
-        )
-        # External-content FTS5 (trigram tokenizer is friendly to CJK + ASCII
-        # substring matching alike).
-        c.execute(
-            "CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts "
-            "USING fts5(fts_content, content='memories', content_rowid='id', "
-            "tokenize='trigram')"
-        )
-        c.execute(
-            "CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN "
-            "INSERT INTO memories_fts(rowid, fts_content) VALUES (new.id, new.fts_content); END"
-        )
-        c.execute(
-            "CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN "
-            "INSERT INTO memories_fts(memories_fts, rowid, fts_content) "
-            "VALUES('delete', old.id, old.fts_content); END"
-        )
-        c.execute(
-            "CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN "
-            "INSERT INTO memories_fts(memories_fts, rowid, fts_content) "
-            "VALUES('delete', old.id, old.fts_content); "
-            "INSERT INTO memories_fts(rowid, fts_content) VALUES (new.id, new.fts_content); END"
         )
         conn.commit()
         
