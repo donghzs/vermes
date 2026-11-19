@@ -11,8 +11,11 @@
 - 幂等：每条事实用稳定 pointer（kind + 归一化值哈希）upsert，重复轮次
   不会在 memories 表累积重复行。
 - 隐私护栏：密码类凭据默认**脱敏存储**（只留首尾 + 长度 + 上下文提示），
-  不把明文口令落本地库；API Key / IP 因复用需要保留原值。行为由
-  ``MASK_PASSWORDS`` 常量控制，置 False 可改为原文存储（不推荐）。
+  不把明文口令落本地库。API Key 类凭据**默认不自动落库**（见
+  ``EXTRACT_CREDENTIALS``）：自动抽取的 key 会进入召回语料、随 prompt 发给
+  模型供应商，而用户并未显式要求持久化；需要 Vermes 记住某个 key 时走显式
+  ``/remember``（note 层），不受该开关影响。IP 仍保留原值（非机密，且复用
+  价值高）。
 - 边界：只抽取"显式结构化事实"，不臆测；误抽概率低，且 L1 可被用户随时
   检视/删除。
 """
@@ -21,7 +24,7 @@ import hashlib
 import logging
 import re
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 from agent._preference_keywords import (
     ZH_PREFERENCE_TRIGGERS,
@@ -32,6 +35,14 @@ logger = logging.getLogger(__name__)
 
 # 密码是否脱敏存储（默认 True，安全优先；设为 False 改存明文）
 MASK_PASSWORDS: bool = True
+
+# 是否把识别到的 API Key **自动**写入 L1 记忆。
+# 默认 False（2026-11-19 调整）：L1 是"自动抽取"，抽到的 key 会进召回语料、
+# 随 prompt 发给模型供应商，而用户并没有显式要求持久化；实测线上库已积累
+# 多条 l1auto# 来源的凭据记录，且用户删除后下一轮对话又被抽回来（循环）。
+# 需要让 Vermes 记住某个 key 时用显式 /remember（走 note 层，不受此开关影响）。
+# 置 True 可恢复 P3-⑪ 原始行为（保留原值以便复用）。
+EXTRACT_CREDENTIALS: bool = False
 
 # 每条事实在 memories 表的 source（与手动 note 区分，便于检索/清理）
 L1_AUTO_SOURCE = "l1_auto"
@@ -192,20 +203,21 @@ def extract_facts(text: str) -> List[L1Fact]:
             lifecycle_tag="reference",
         ))
 
-    # 2) API Key
-    for rx in _API_KEY_RES:
-        for m in rx.finditer(text):
-            val = m.group(1) if m.groups() and m.group(1) else m.group(0)
-            if not val or len(val) < 12:
-                continue
-            # 排除纯 IP 段被长随机串兜底误抽
-            if _IP_RE.fullmatch(val):
-                continue
-            _add(L1Fact(
-                kind="api_key", value=val, raw_value=val, snippet=m.group(0),
-                content=f"API Key: {val} （自动抽取，注意属敏感凭据）",
-                lifecycle_tag="reference",
-            ))
+    # 2) API Key —— 默认关闭自动落库（见 EXTRACT_CREDENTIALS 说明）
+    if EXTRACT_CREDENTIALS:
+        for rx in _API_KEY_RES:
+            for m in rx.finditer(text):
+                val = m.group(1) if m.groups() and m.group(1) else m.group(0)
+                if not val or len(val) < 12:
+                    continue
+                # 排除纯 IP 段被长随机串兜底误抽
+                if _IP_RE.fullmatch(val):
+                    continue
+                _add(L1Fact(
+                    kind="api_key", value=val, raw_value=val, snippet=m.group(0),
+                    content=f"API Key: {val} （自动抽取，注意属敏感凭据）",
+                    lifecycle_tag="reference",
+                ))
 
     # 3) 密码
     for rx in _PASSWORD_RES:
@@ -256,6 +268,32 @@ def extract_facts(text: str) -> List[L1Fact]:
 
 # ── 提交 ──────────────────────────────────────────────────────────────────
 
+# 写入失败可见性。
+# 2026-11-19 事故复盘：commit_facts 的 except 只打一条 WARNING 就跳过，于是
+# memories_au 触发器残缺（UPDATE 必抛）时，L1 记忆写入连续失败约 50 天、
+# memories 表 9-28 之后再无新增，全程无告警。现在：失败计数 + 首次/每 N 次
+# 打 ERROR（带栈），计数经 get_commit_stats() 暴露给健康检查与测试。
+L1_FAILURE_LOG_EVERY = 50
+_COMMIT_STATS: Dict[str, Any] = {
+    "attempted": 0,   # 尝试写入的事实条数
+    "committed": 0,   # 成功条数
+    "failed": 0,      # 失败条数（累计，进程级）
+    "last_error": None,
+}
+
+
+def get_commit_stats() -> Dict[str, Any]:
+    """返回 L1 提交累计统计（进程级快照）。"""
+    return dict(_COMMIT_STATS)
+
+
+def reset_commit_stats() -> None:
+    """清零统计（测试用）。"""
+    _COMMIT_STATS.update(
+        {"attempted": 0, "committed": 0, "failed": 0, "last_error": None}
+    )
+
+
 def commit_facts(facts: List[L1Fact]) -> int:
     """把抽取到的事实写入 L1（按 pointer_key 跨事实去重）。返回成功条数。"""
     if not facts:
@@ -268,6 +306,7 @@ def commit_facts(facts: List[L1Fact]) -> int:
         if f.pointer_key in seen:
             continue
         seen.add(f.pointer_key)
+        _COMMIT_STATS["attempted"] += 1
         try:
             _mf_record({
                 "source": L1_AUTO_SOURCE,
@@ -279,8 +318,20 @@ def commit_facts(facts: List[L1Fact]) -> int:
                 "lifecycle_tag": f.lifecycle_tag,
             })
             committed += 1
-        except Exception:
-            logger.warning("L1 commit failed for %s (skip)", f.kind, exc_info=True)
+            _COMMIT_STATS["committed"] += 1
+        except Exception as exc:
+            _COMMIT_STATS["failed"] += 1
+            _COMMIT_STATS["last_error"] = f"{type(exc).__name__}: {exc}"
+            failed = _COMMIT_STATS["failed"]
+            # 首次失败必须可见（带完整栈），之后按阈值降噪，避免刷屏
+            if failed == 1 or failed % L1_FAILURE_LOG_EVERY == 0:
+                logger.error(
+                    "L1 commit failed for %s（累计失败 %d 次）—— 记忆写入正在丢失，"
+                    "请检查 memories 表触发器/FTS 索引",
+                    f.kind, failed, exc_info=True,
+                )
+            else:
+                logger.debug("L1 commit failed for %s (skip)", f.kind)
     return committed
 
 

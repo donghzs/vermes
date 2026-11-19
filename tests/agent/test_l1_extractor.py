@@ -44,15 +44,33 @@ def test_extract_ip_rejects_octet_over_255():
 
 # ── API Key：中英双用例 ───────────────────────────────────────────────────
 
-def test_extract_api_key_en_and_zh():
+def test_api_key_not_extracted_by_default():
+    """默认不把自动识别到的凭据写进 L1（2026-11-19 起）。
+
+    理由：自动抽取的 key 会进召回语料、随 prompt 发给模型供应商，
+    用户并未显式要求持久化。需要记住时走显式 /remember。
+    """
     from agent.l1_extractor import extract_facts
 
     f_en = extract_facts("use sk-abc123DEF456-ghi789JKL012 for openai")
+    assert not any(f.kind == "api_key" for f in f_en), "默认不应自动抽取 API Key"
+
+    f_zh = extract_facts("我的 token 是 abcdefghijklmnopqrstuvwxyz123456 请保存")
+    assert not any(f.kind == "api_key" for f in f_zh), "默认不应自动抽取 API Key（中文）"
+
+
+def test_extract_api_key_when_enabled(monkeypatch):
+    """EXTRACT_CREDENTIALS=True 时恢复原始抽取行为（中英双用例）。"""
+    from agent import l1_extractor
+
+    monkeypatch.setattr(l1_extractor, "EXTRACT_CREDENTIALS", True)
+
+    f_en = l1_extractor.extract_facts("use sk-abc123DEF456-ghi789JKL012 for openai")
     keys_en = [f.value for f in f_en if f.kind == "api_key"]
     assert "sk-abc123DEF456-ghi789JKL012" in keys_en, "英文 sk- 前缀 Key 应被抽到"
 
     # 中文：长随机串兜底命中（赋值式被'是'隔断，验证兜底路径）
-    f_zh = extract_facts("我的 token 是 abcdefghijklmnopqrstuvwxyz123456 请保存")
+    f_zh = l1_extractor.extract_facts("我的 token 是 abcdefghijklmnopqrstuvwxyz123456 请保存")
     keys_zh = [f.value for f in f_zh if f.kind == "api_key"]
     assert "abcdefghijklmnopqrstuvwxyz123456" in keys_zh, "中文语境的 32+ 位 Key 应被抽到"
 
@@ -209,3 +227,54 @@ def test_index_skills_does_not_write_memories(tmp_path, monkeypatch):
     conn.close()
     assert n == 2, "index_skills 应返回技能数"
     assert after == before, f"index_skills 不应写入 memories 表 (before={before}, after={after})"
+
+
+# ── 写入失败必须可见（2026-11-19 事故：静默 50 天）─────────────────────
+
+def test_commit_failure_is_counted_and_logged_as_error(tmp_path, monkeypatch, caplog):
+    """record() 抛错时：计数 +1、last_error 记录、日志级别为 ERROR。
+
+    反例保护：旧实现只打 WARNING 就跳过，导致触发器残缺时记忆写入
+    连续失败 50 天无人发现。
+    """
+    import logging
+
+    from agent import l1_extractor
+    from agent.l1_extractor import L1Fact, commit_facts, get_commit_stats, reset_commit_stats
+
+    reset_commit_stats()
+
+    def _boom(_memory):
+        raise sqlite3.OperationalError("2 values for 3 columns")
+
+    monkeypatch.setattr("agent.memory_fabric.record", _boom)
+
+    with caplog.at_level(logging.ERROR, logger="agent.l1_extractor"):
+        n = commit_facts([L1Fact(kind="ip", value="10.0.0.9", raw_value="10.0.0.9",
+                                 snippet="10.0.0.9", content="IP 地址: 10.0.0.9")])
+
+    stats = get_commit_stats()
+    assert n == 0
+    assert stats["failed"] == 1, "失败必须计数"
+    assert stats["attempted"] == 1
+    assert "2 values for 3 columns" in (stats["last_error"] or "")
+    assert any(r.levelno >= logging.ERROR for r in caplog.records), "必须打 ERROR 级别日志"
+
+
+def test_commit_success_is_counted(tmp_path, monkeypatch):
+    """正常写入时计数递增，last_error 保持 None。"""
+    from agent import memory_fabric as mf
+    from agent.l1_extractor import L1Fact, commit_facts, get_commit_stats, reset_commit_stats
+
+    db = tmp_path / "stats.db"
+    mf._init_db(db)
+    monkeypatch.setattr(mf, "_get_index_db", lambda: db)
+    reset_commit_stats()
+
+    n = commit_facts([L1Fact(kind="ip", value="10.1.1.1", raw_value="10.1.1.1",
+                             snippet="10.1.1.1", content="IP 地址: 10.1.1.1")])
+
+    stats = get_commit_stats()
+    assert n == 1
+    assert stats == {"attempted": 1, "committed": 1, "failed": 0, "last_error": None}
+    assert _count_l1_auto(db) == 1
