@@ -455,6 +455,10 @@ def test_scan_evolution_proposals_auto_apply(tmp_path, monkeypatch):
     monkeypatch.setattr(mr, "_load_state", lambda: dict(state))
     monkeypatch.setattr(mr, "_save_state", lambda s: (state.clear(), state.update(s)))
 
+    # 必须隔离 config：不 patch 就会读真实 ~/.vermes/config.yaml（duplicate=0.7），
+    # 基准变 0.7 → 0.88 相对变化 26% > 20% → 被判 L2、根本不进自动 apply。
+    _patch_cfg(monkeypatch)
+
     cand = {"task_type": "web", "title": "auto-test", "rationale": "r",
             "config_patch": {"memory": {"autoResolve": {"duplicate": 0.88}}},
             "expected_effect": "e"}
@@ -534,11 +538,16 @@ def test_magnitude_guard_blocks_large_delta(monkeypatch):
 
 def test_magnitude_guard_uses_effective_autoresolve_baseline(monkeypatch):
     """基准要走 _load_auto_resolve_config（含别名归一/默认兜底），
-    否则用户没显式写该键时会被误判成"新增 dial 无基准"。"""
+    否则用户没显式写该键时会被误判成"新增 dial 无基准"。
+
+    兜底基准是 **0.7**（config.py 默认段与 _load_auto_resolve_config 的
+    defaults 一致；此用例曾按 0.9 写，是旧的常量漂移）。故候选取 0.72
+    （0.7→0.72 = 2.9% < 20%）才能验证「走兜底基准」而非「被判越界」。
+    """
     import vermes_cli.config as vc
     monkeypatch.setattr(vc, "load_config", lambda: {"memory": {}, "evolution": {}})
     over, _ = mr._exceeds_magnitude(
-        {"memory": {"autoResolve": {"duplicate": 0.85}}})   # 兜底基准 0.9
+        {"memory": {"autoResolve": {"duplicate": 0.72}}})   # 兜底基准 0.7
     assert over is False
 
 
@@ -610,6 +619,10 @@ def test_scan_routes_large_delta_to_l2_queue(tmp_path, monkeypatch):
     state = {}
     monkeypatch.setattr(mr, "_load_state", lambda: dict(state))
     monkeypatch.setattr(mr, "_save_state", lambda s: (state.clear(), state.update(s)))
+
+    # 必须隔离 config（否则基准取真实 config 的 0.7，0.7→0.6 只有 14%，
+    # 判不出 L2，用例失效）
+    _patch_cfg(monkeypatch)
 
     # 0.9 → 0.6 = 33% > 20%
     cand = {"task_type": "web", "title": "too-aggressive", "rationale": "r",
