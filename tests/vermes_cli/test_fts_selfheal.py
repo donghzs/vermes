@@ -35,11 +35,16 @@ def _corrupt_trigram(path: Path) -> None:
       3.53.x → integrity_check 返回 ``fts5: corruption found reading blob``
       3.45.x → integrity_check 直接抛 DatabaseError
     两者都算前置成功，否则测试在旧版本上会以「构造失败」为名假红。
+
+    同时清掉全检节流时间戳：真实事故形态是「升级后首次开库」（那时还没有
+    时间戳记录），而本测试刚建过库、时间戳是新的，不清就会落在 TTL 窗口内
+    被有意跳过——那是节流的设计取舍，不是自愈失效。
     """
     con = sqlite3.connect(str(path))
     try:
         con.execute("DELETE FROM messages_fts_trigram_idx")
         con.execute("DELETE FROM messages_fts_trigram_data WHERE id > 1")
+        con.execute("DELETE FROM state_meta WHERE key='fts_last_full_check'")
         con.commit()
         try:
             rows = [r[0] for r in con.execute("PRAGMA integrity_check").fetchall()]
@@ -153,9 +158,12 @@ def test_non_fts_corruption_is_left_alone(tmp_path):
 
     db._heal_corrupt_fts(cur)
 
+    # state_meta 的全检时间戳属于节流记账，不是修数据；除此之外不许有任何
+    # DDL/DML——非 FTS 损坏盲修会把数据修没。
     writes = [
         s for s in cur.executed
         if s.strip().upper().startswith(("DROP", "CREATE", "INSERT", "DELETE", "UPDATE"))
+        and "state_meta" not in s
     ]
     assert writes == [], f"非 FTS 损坏不应有任何 DDL/DML，实际 {writes}"
 
@@ -375,6 +383,100 @@ def test_partial_backfill_keeps_pending_marker(tmp_path):
     assert "messages_fts_trigram" in pending, (
         f"回填不完整时必须保留待修复标记（下次开库重试），实际 {cur.meta}"
     )
+
+
+# ── 全检节流（2026-11-22）：539ms → 24h 一次 ───────────────────────────────
+#
+# 只有 PRAGMA integrity_check 能发现「表能打开、倒排索引内容坏」这一形态，
+# 但它扫全库（线上 135MB / 7212 行实测 539ms）。SessionDB 在 gateway /
+# web_server 里可能每请求新建一次，故按 TTL 摊销；TTL 内仍做 0.1ms 的
+# 逐表探测 + 空索引检测 + marker 续修。
+
+def test_full_check_skipped_within_ttl(tmp_path, caplog):
+    from vermes_state import SessionDB
+
+    path = _db(tmp_path)
+    with caplog.at_level(logging.DEBUG, logger="vermes_state"):
+        db = SessionDB(db_path=path)
+        db.close()
+    assert any("FTS 全量完整性检查开始" in r.getMessage() for r in caplog.records), (
+        "首次开库（无时间戳记录）必须做全检"
+    )
+
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger="vermes_state"):
+        db2 = SessionDB(db_path=path)
+        db2.close()
+    assert not any("FTS 全量完整性检查开始" in r.getMessage() for r in caplog.records), (
+        "TTL 内不应重复全检"
+    )
+
+
+def test_full_check_runs_after_ttl_expires(tmp_path, caplog):
+    import time as _time
+
+    from vermes_state import SessionDB
+
+    path = _db(tmp_path)
+    db = SessionDB(db_path=path)
+    db.close()
+
+    # 把时间戳改到 TTL 之外
+    con = sqlite3.connect(str(path))
+    try:
+        con.execute(
+            "UPDATE state_meta SET value = ? WHERE key='fts_last_full_check'",
+            (repr(_time.time() - 25 * 3600),),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger="vermes_state"):
+        db2 = SessionDB(db_path=path)
+        db2.close()
+    assert any("FTS 全量完整性检查开始" in r.getMessage() for r in caplog.records), (
+        "TTL 过期后必须重新全检"
+    )
+
+
+def test_pending_marker_bypasses_ttl_throttle(tmp_path, caplog):
+    """有残留标记时，即使 TTL 内也必须重建（标记就是「上次没修完」的证据）。"""
+    from vermes_state import SessionDB
+
+    path = _db(tmp_path)
+    db = SessionDB(db_path=path)
+    _seed(db)
+    db.close()  # 此时 fts_last_full_check 是新的（TTL 内）
+
+    con = sqlite3.connect(str(path))
+    try:
+        con.execute("DELETE FROM messages_fts_trigram")
+        from vermes_state import FTS_TRIGRAM_SQL
+        con.executescript(FTS_TRIGRAM_SQL)
+        con.execute(
+            "INSERT OR REPLACE INTO state_meta(key, value) "
+            "VALUES('fts_heal_pending', 'messages_fts_trigram')"
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="vermes_state"):
+        db2 = SessionDB(db_path=path)
+        db2.close()
+
+    con = sqlite3.connect(str(path))
+    try:
+        n_msg = con.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        n_tri = con.execute("SELECT COUNT(*) FROM messages_fts_trigram").fetchone()[0]
+    finally:
+        con.close()
+
+    assert n_tri == n_msg, f"标记存在时必须续修，实际 {n_tri}/{n_msg}"
+    assert any("索引重建完成" in r.getMessage() for r in caplog.records)
 
 
 # ── shadow 表残留：不能把开库卡死在 "already exists" ────────────────────

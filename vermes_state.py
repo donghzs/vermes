@@ -994,6 +994,45 @@ def _create_fts_table(cursor, table: str, ddl: str) -> None:
         cursor.executescript(ddl)
 
 
+# FTS 全量完整性检查的节流窗口（秒）。
+#
+# 只有 ``PRAGMA integrity_check`` 能发现「表能打开、但倒排索引内容坏」这一形态
+# （探测语句和空索引检测都看不出来）。代价是它扫全库：线上 135MB / 7212 行
+# 实测 539ms，占开库耗时几乎全部；而逐表探测只要 0.1ms。SessionDB 在
+# gateway / web_server 里可能每请求新建一次，每次 539ms 是不可接受的卡顿。
+#
+# 折中：24h 内只做便宜的探测（0.1ms），全检按 TTL 摊销。最坏情况是损坏
+# 存在但未被发现最长 24h——比旧行为（每次全检）弱，但比「永不检查」强得多。
+# 置 0 恢复旧行为（每次开库全检）。
+_FTS_FULL_CHECK_TTL_S = 24 * 3600
+_FTS_LAST_CHECK_KEY = "fts_last_full_check"
+
+
+def _fts_full_check_due(cursor) -> bool:
+    """距上次全检是否已超过 TTL（或无记录 / 记录损坏 → 视为到期）。"""
+    if _FTS_FULL_CHECK_TTL_S <= 0:
+        return True
+    row = cursor.execute(
+        "SELECT value FROM state_meta WHERE key = ?", (_FTS_LAST_CHECK_KEY,)
+    ).fetchone()
+    if row is None:
+        return True
+    raw = row["value"] if isinstance(row, sqlite3.Row) else row[0]
+    try:
+        last = float(raw)
+    except (TypeError, ValueError):
+        return True
+    return (time.time() - last) >= _FTS_FULL_CHECK_TTL_S
+
+
+def _fts_mark_full_check(cursor) -> None:
+    cursor.execute(
+        "INSERT INTO state_meta (key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (_FTS_LAST_CHECK_KEY, repr(time.time())),
+    )
+
+
 class SessionDB:
     """
     SQLite-backed session storage with FTS5 search.
@@ -1647,7 +1686,10 @@ class SessionDB:
         #    实测两种形态：
         #      · malformed inverted index for FTS5 table main.messages_fts_trigram
         #      · fts5: corruption found reading blob 10 from table "messages_fts_trigram"
-        if len(damaged) < len(fts_tables):
+        #    全检昂贵（539ms / 135MB 库），按 TTL 摊销；TTL 内只靠上面 0.1ms
+        #    的逐表探测 + 空索引检测兜底（见 _FTS_FULL_CHECK_TTL_S 说明）。
+        if len(damaged) < len(fts_tables) and _fts_full_check_due(cursor):
+            logger.debug("FTS 全量完整性检查开始（距上次超过 %ss）", _FTS_FULL_CHECK_TTL_S)
             try:
                 rows = cursor.execute("PRAGMA integrity_check").fetchall()
             except sqlite3.DatabaseError as exc:
@@ -1675,6 +1717,9 @@ class SessionDB:
                         )
                         if pattern.search(text):
                             damaged.setdefault(table, text)
+                # 全检成功跑完才记时间戳；抛错说明表 xConnect 失败，
+                # 下次开库仍需全检（不写时间戳即不节流）。
+                _fts_mark_full_check(cursor)
 
         if not damaged:
             return
