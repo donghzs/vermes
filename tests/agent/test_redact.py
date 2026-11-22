@@ -33,6 +33,17 @@ class TestKnownPrefixes:
         result = redact_sensitive_text("token: ghp_abc123def456ghi789jkl")
         assert "abc123def456" not in result
 
+    def test_agnes_cpk_key_without_assignment(self):
+        """裸 cpk- key 也要脱敏（不只靠 `AGNES_API_KEY=` 赋值式兜住）。
+
+        2026-11-23 审计：self-model.db 里 45 行明文里有直接回显裸 key 的形态，
+        旧的 ENV_ASSIGN 规则只在「变量名=值」时生效，裸串会漏。
+        """
+        key = "cpk-" + "a1B2c3D4e5F6g7H8i9J0" * 2
+        result = redact_sensitive_text(f"echoed {key} back")
+        assert key[:20] not in result, result
+        assert "echoed" in result and "back" in result, "非凭据部分不应被改动"
+
     def test_github_pat_fine_grained(self):
         result = redact_sensitive_text("github_pat_abc123def456ghi789jklmno")
         assert "abc123def456" not in result

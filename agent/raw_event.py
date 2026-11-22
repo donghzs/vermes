@@ -23,6 +23,51 @@ from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
+# ── 落库脱敏（2026-11-23 审计）──────────────────────────────────────────────
+# 线上 self-model.db 里发现 45 行明文凭据（outcomes.action / details /
+# decisions / raw_events.result_preview），来源是工具参数与输出被原样持久化：
+# 用户让 agent 执行 `echo 'AGNES_API_KEY=cpk-...' >> ~/.vermes/.env` 时，命令
+# 本身和回显都被存了下来；`cat ~/.vermes/config.yaml` 的 provider api_key 同理。
+# 而 `outcomes` 是 `raw_events` 的视图，所以两条路径同源，收口点就是这里。
+_redact_fn = None
+_redact_checked = False
+
+
+def _redactor():
+    """惰性取 agent.redact.redact_sensitive_text；不可用时告警一次并降级。"""
+    global _redact_fn, _redact_checked
+    if not _redact_checked:
+        _redact_checked = True
+        try:
+            from agent.redact import redact_sensitive_text
+            _redact_fn = redact_sensitive_text
+        except Exception:  # noqa: BLE001
+            logger.error(
+                "agent.redact 不可用：工具 I/O 将原样落库（可能含明文凭据）",
+                exc_info=True,
+            )
+            _redact_fn = False
+    return _redact_fn or None
+
+
+def _redacted_preview(text: str, limit: int) -> str:
+    """先脱敏再截断。
+
+    顺序不可颠倒：先截断会把长凭据切成两半，脱敏正则匹配不到，反而漏出前缀。
+    取 ``limit * 4`` 的窗口做脱敏（覆盖截断边界上的完整凭据），再截到 limit。
+
+    这里用 ``force=True``：落库数据是永久留存，且后续会经检索回灌进 prompt
+    发给模型供应商——不能因为用户为调试日志而关掉脱敏（``VERMES_REDACT_SECRETS``）
+    就在库/向量里留下明文。
+    """
+    if not text:
+        return ""
+    window = str(text)[: limit * 4]
+    redact = _redactor()
+    if redact is not None:
+        window = redact(window, force=True)
+    return window[:limit]
+
 # ── Health check: detect silent emergence chain failure ─────────────────────
 # If _maybe_trigger_clustering hasn't successfully completed in >6h,
 # log an ERROR so the user knows the self-evolution system went silent.
@@ -357,8 +402,8 @@ def record_raw_event(
     event = RawEvent(
         timestamp=timestamp,
         tool_name=tool_name,
-        args_preview=str(tool_args)[:200],
-        result_preview=(str(result)[:500] if result else ""),
+        args_preview=_redacted_preview(tool_args, 200),
+        result_preview=_redacted_preview(result, 500) if result else "",
         success=not is_error,
         duration=duration,
         session_id=session_id,
@@ -377,12 +422,12 @@ def record_raw_event(
 
             emb_parts = [
                 f"Tool: {tool_name}",
-                f"Args: {str(tool_args)[:200]}",
+                f"Args: {_redacted_preview(tool_args, 200)}",
             ]
             if is_error:
-                emb_parts.append(f"Error: {str(result)[:200]}")
+                emb_parts.append(f"Error: {_redacted_preview(result, 200)}")
             else:
-                emb_parts.append(f"Success: {str(result)[:200]}")
+                emb_parts.append(f"Success: {_redacted_preview(result, 200)}")
             emb_content = " | ".join(emb_parts)
             if not skip_embedding:
                 store_embedding(emb_content, target=f"raw_event:{rowid}")

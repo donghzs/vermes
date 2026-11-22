@@ -20,6 +20,42 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 
+# ── 凭据脱敏 ──────────────────────────────────────────────────────────────
+# 2026-11-23 审计：root logger 设成 DEBUG（见下方 install）后，
+# `telegram.ext.ExtBot` 会把 `https://api.telegram.org/bot<id>:<token>` 整条
+# 打进日志；而这里原本用裸 `logging.Formatter`，项目自带的
+# `agent.redact.RedactingFormatter` 从未被接上 —— 结果是 telegram bot token
+# 明文落盘 184 次 / 跨 8 个文件（10-25 → 11-21），且与 config.yaml 里在用的
+# 是同一枚。这里把脱敏器接到两个 handler 上，并覆盖 print() 的落盘路径。
+#
+# 脱敏开关沿用项目既有约定：`VERMES_REDACT_SECRETS`（默认开，见 agent/redact）。
+
+_redact_text = None
+
+
+def _get_redactor():
+    """惰性加载 agent.redact（避免 import 期的循环依赖与启动开销）。"""
+    global _redact_text
+    if _redact_text is None:
+        try:
+            from agent.redact import redact_sensitive_text
+            _redact_text = redact_sensitive_text
+        except Exception:  # noqa: BLE001 — 脱敏不可用不能阻断日志
+            logger.warning("agent.redact 不可用，日志/落盘将不做凭据脱敏", exc_info=True)
+            _redact_text = False  # 哨兵：不再重试
+    return _redact_text or None
+
+
+def _make_formatter(fmt: str) -> logging.Formatter:
+    """优先返回带脱敏的 Formatter，不可用时退回裸 Formatter。"""
+    try:
+        from agent.redact import RedactingFormatter
+        return RedactingFormatter(fmt)
+    except Exception:  # noqa: BLE001
+        logger.warning("agent.redact 不可用，日志格式将不做凭据脱敏", exc_info=True)
+        return logging.Formatter(fmt)
+
+
 _DATE_LOG_RE = re.compile(r"^vermes_(\d{8})\.log(?:\.\d+)?$")
 
 
@@ -57,6 +93,10 @@ class _TeeStream:
             if self.original is not None:
                 self.original.write(data)
             try:
+                # 落盘前脱敏：print() 绕过 logging，直接用裸文本写文件。
+                redact = _get_redactor()
+                if redact is not None:
+                    data = redact(data)
                 self._f.write(data)
                 if self._f.tell() > self.max_bytes:
                     self._rotate()
@@ -176,7 +216,7 @@ def install(log_dir: str | Path | None = None) -> Path:
         # stdout handler — 用户可见
         sh = logging.StreamHandler(sys.__stdout__)
         sh.setLevel(logging.INFO)
-        sh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+        sh.setFormatter(_make_formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
         root.addHandler(sh)
 
         # 文件 handler — 完整日志链（轮转，对齐 config max_size_mb/backup_count）
@@ -185,7 +225,7 @@ def install(log_dir: str | Path | None = None) -> Path:
             encoding="utf-8",
         )
         fh.setLevel(logging.DEBUG)
-        fh.setFormatter(logging.Formatter(
+        fh.setFormatter(_make_formatter(
             "%(asctime)s [%(levelname)s] %(name)s:%(lineno)d: %(message)s"
         ))
         root.addHandler(fh)

@@ -456,3 +456,102 @@ class TestReplaySession:
         assert st.total_events == 0
         assert st.success_rate == 0.0
         assert st.timeline == []
+
+
+# ── 落库脱敏（2026-11-23 审计）────────────────────────────────────────────────
+
+class TestRecordRawEventRedaction:
+    """工具 I/O 落库前必须脱敏。
+
+    线上 self-model.db 实测 45 行明文凭据：outcomes.action 存了
+    ``echo 'AGNES_API_KEY=cpk-...' >> ~/.vermes/.env`` 这样的命令原文，
+    outcomes/details + raw_events.result_preview 存了命令回显与
+    ``cat ~/.vermes/config.yaml`` 的 provider api_key。
+    ``outcomes`` 是 ``raw_events`` 的视图，所以收口点就在 record_raw_event。
+    """
+
+    def test_telegram_token_not_persisted(self, temp_db):
+        tok = "8786082491:" + "A" * 35
+        with _mock_db(temp_db):
+            rowid = record_raw_event(
+                tool_name="terminal",
+                tool_args={"command": "cat /tmp/bot.txt"},
+                result=f"https://api.telegram.org/bot{tok}/getMe",
+                is_error=False,
+                duration=0.1,
+                session_id="redact-1",
+                skip_embedding=True,
+            )
+        c = sqlite3.connect(temp_db)
+        row = c.execute("SELECT result_preview FROM raw_events WHERE id=?", (rowid,)).fetchone()
+        c.close()
+        assert tok not in row[0], "telegram bot token 不应明文落库"
+        assert "***" in row[0], "应保留脱敏占位符，便于看出这里有凭据"
+
+    def test_env_assignment_in_args_not_persisted(self, temp_db):
+        key = "cpk-" + "Z" * 40
+        with _mock_db(temp_db):
+            rowid = record_raw_event(
+                tool_name="terminal",
+                tool_args={"command": f"echo 'AGNES_API_KEY={key}' >> ~/.vermes/.env"},
+                result="ok",
+                is_error=False,
+                duration=0.1,
+                session_id="redact-2",
+                skip_embedding=True,
+            )
+        c = sqlite3.connect(temp_db)
+        row = c.execute("SELECT args_preview FROM raw_events WHERE id=?", (rowid,)).fetchone()
+        c.close()
+        assert key not in row[0], "API key 不应明文落库"
+        assert "AGNES_API_KEY" in row[0], "变量名可保留，值必须脱敏"
+
+    def test_secret_straddling_truncation_boundary_not_leaked(self, temp_db):
+        """先截断后脱敏会漏：把裸凭据放在 500 字符边界上验证顺序正确。
+
+        必须用裸 token（不带 ``API_KEY=`` 前缀）：赋值式即使被截断也能整段掩掉，
+        测不出顺序错误。裸 token 靠前缀正则（要求 ``sk-`` 后 ≥10 字符），截断后
+        只剩 6 个字符 → 匹配不上 → 会漏出连续字符且完全没有掩码痕迹。
+        用 ``result``（纯字符串、limit=500）而非 ``tool_args``：后者经 ``str(dict)``
+        会被多包一层 ``{'command': ...}``，把偏移推过边界，测不到。
+        """
+        key = "sk-" + "Q" * 30
+        result = "x" * 490 + f" {key}"
+        with _mock_db(temp_db):
+            rowid = record_raw_event(
+                tool_name="terminal",
+                tool_args={"command": "cat out.txt"},
+                result=result,
+                is_error=False,
+                duration=0.1,
+                session_id="redact-3",
+                skip_embedding=True,
+            )
+        c = sqlite3.connect(temp_db)
+        row = c.execute("SELECT result_preview FROM raw_events WHERE id=?", (rowid,)).fetchone()
+        c.close()
+        assert "QQQQQQ" not in row[0], f"截断边界上的凭据泄漏: {row[0][480:]}"
+        assert "..." in row[0], "凭据应被脱敏成 sk-QQQ...QQQQ 形态（有掩码痕迹）"
+
+    def test_embedding_content_redacted(self, temp_db, monkeypatch):
+        """embedding 原文也会入库（embeddings.content[:500]），必须同样脱敏。"""
+        captured = {}
+
+        def _fake_store(content, target="memory"):
+            captured["content"] = content
+
+        import agent.hybrid_retriever as hr
+        monkeypatch.setattr(hr, "store_embedding", _fake_store)
+
+        key = "cpk-" + "Y" * 40
+        with _mock_db(temp_db):
+            record_raw_event(
+                tool_name="terminal",
+                tool_args={"command": f"export API_KEY={key}"},
+                result=f"echoed {key}",
+                is_error=False,
+                duration=0.1,
+                session_id="redact-4",
+            )
+        assert captured.get("content"), "embedding 未被调用"
+        assert key not in captured["content"], "embedding 原文不应含明文凭据"
