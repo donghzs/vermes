@@ -367,13 +367,32 @@ def store_embedding(content: str, target: str = "memory") -> None:
 
     Fire-and-forget: 实际写入在后台线程执行，调用方无需等待网络 I/O。
     Embedding 是"写时"操作，不需要同步等结果，异步化能显著降低交互延迟。
+
+    安全边界（2026-11-23 凭据事故）：``content`` 既是**落库文本**（``embeddings``
+    表永久留存、被语义检索命中后回灌 prompt），也是**外发报文**（``_get_embedding``
+    把它 POST 给 provider 的 ``/embeddings``）。两条链路都不允许出现凭据明文，
+    所以脱敏必须发生在取向量之前，而不是只在写库前。
+
+    ``content_hash`` 仍按**原文**计算：``delete_embedding`` 传原文过来，hash 一变
+    就删不到行，会把已失效的向量留在索引里。
     """
     if not content.strip():
         return
 
+    content_hash = hashlib.sha256(content.encode()).hexdigest()
+    stored = content
+    try:
+        from agent.redact import redact_sensitive_text
+
+        stored = redact_sensitive_text(content, force=True)
+    except Exception:
+        logger.error(
+            "embedding 落库脱敏不可用，本条以明文写入 —— 脱敏器加载失败", exc_info=True
+        )
+
     def _do_store():
         try:
-            vec = _get_embedding(content)
+            vec = _get_embedding(stored)
             if not vec:
                 # No embedding available (provider has no /embeddings endpoint,
                 # auth failure, network error, etc.). Skip the write instead of
@@ -387,7 +406,7 @@ def store_embedding(content: str, target: str = "memory") -> None:
             conn.execute(
                 """INSERT OR REPLACE INTO embeddings (content_hash, content, target, vector, created_at)
                    VALUES (?, ?, ?, ?, ?)""",
-                (hashlib.sha256(content.encode()).hexdigest(), content[:500], target, blob, __import__("datetime").datetime.now().isoformat()),
+                (content_hash, stored[:500], target, blob, __import__("datetime").datetime.now().isoformat()),
             )
             conn.commit()
         except Exception as exc:

@@ -49,8 +49,18 @@ def save_trajectory(trajectory: List[Dict[str, Any]], model: str,
     }
 
     try:
+        line = json.dumps(entry, ensure_ascii=False)
+        # 落盘脱敏：轨迹是**完整对话**（用户原文 + 工具参数 + 结果），而 JSONL 会
+        # 长期留在磁盘上，还可能被打包进训练样本。凭据一旦进来就是永久留存。
+        # 与 raw_event/append_message 同一套 force=True 语义。
+        try:
+            from agent.redact import redact_sensitive_text
+
+            line = redact_sensitive_text(line, force=True)
+        except Exception:  # noqa: BLE001
+            logger.warning("轨迹落盘脱敏不可用，本条以明文写入", exc_info=True)
         with open(filename, "a", encoding="utf-8") as f:
-            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            f.write(line + "\n")
         logger.info("Trajectory saved to %s", filename)
     except Exception as e:
         logger.warning("Failed to save trajectory: %s", e)
