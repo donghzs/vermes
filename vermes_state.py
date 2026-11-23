@@ -30,6 +30,52 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
 
 logger = logging.getLogger(__name__)
 
+
+def _message_redaction_enabled() -> bool:
+    """落库脱敏开关（默认开）。
+
+    默认开启是因为 ``messages`` 表是**永久留存**通道：内容会被 FTS5 建立索引、
+    被 trigram 索引后语义检索、并在跨会话恢复时整段回灌进 prompt 发给模型供应商。
+    一次明文落库 = 永久扩散面。
+
+    需要「原始对话存档」语义时可设 ``VERMES_REDACT_MESSAGES=0`` 关闭，
+    但这是显式承担风险的开关，不是推荐配置。
+    """
+    raw = os.environ.get("VERMES_REDACT_MESSAGES")
+    if raw is None:
+        return True
+    return raw.strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _redact_for_storage(value: Any) -> Any:
+    """把待落库的自由文本交给既有脱敏器，挡掉凭据明文。
+
+    与 ``agent/raw_event.py::_redacted_preview`` 同一套语义 —— ``force=True``：
+    落库数据永久留存且会回灌 prompt，不能因为用户为调试日志关掉
+    ``VERMES_REDACT_SECRETS`` 就在库里留明文。
+
+    只作用于 content / reasoning / tool_calls 这类自由文本；``tool_call_id``、
+    ``tool_name``、``platform_message_id``、``session_id`` 等结构化标识一律不碰
+    —— 它们是路由键，误擦会直接打断会话（2026-11-23 已因此事故回填过 41 个会话）。
+
+    脱敏器不可用时 fail-open 并显式 ERROR：落库不能因为脱敏崩掉整轮对话，
+    但静默降级本身就是缺陷，必须留痕。
+    """
+    if not value or not isinstance(value, str):
+        return value
+    if not _message_redaction_enabled():
+        return value
+    try:
+        from agent.redact import redact_sensitive_text
+
+        return redact_sensitive_text(value, force=True)
+    except Exception:
+        logger.error(
+            "消息落库脱敏不可用，本条内容以明文写入 —— 脱敏器加载失败", exc_info=True
+        )
+        return value
+
+
 def _delegate_from_json(col: str = "model_config") -> str:
     return f"json_extract(COALESCE({col}, '{{}}'), '$._delegate_from')"
 
@@ -3792,6 +3838,18 @@ class SessionDB:
         # Multimodal content (list of parts) must be JSON-encoded: sqlite3
         # cannot bind list/dict parameters directly.
         stored_content = self._encode_content(content)
+
+        # Single choke point for redaction: every free-text field that lands in
+        # ``messages`` goes through here. Doing it on the serialized forms keeps
+        # the JSON valid (only matched token text is replaced) and makes the
+        # ordering unambiguous: encode -> redact -> bind.
+        stored_content = _redact_for_storage(stored_content)
+        tool_calls_json = _redact_for_storage(tool_calls_json)
+        reasoning = _redact_for_storage(reasoning)
+        reasoning_content = _redact_for_storage(reasoning_content)
+        reasoning_details_json = _redact_for_storage(reasoning_details_json)
+        codex_items_json = _redact_for_storage(codex_items_json)
+        codex_message_items_json = _redact_for_storage(codex_message_items_json)
 
         # Pre-compute tool call count
         num_tool_calls = 0
