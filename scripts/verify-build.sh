@@ -213,19 +213,52 @@ else
 fi
 
 # ── 6. 版本号一致性 ──
+# 注意：包内路径随布局不同（Electron 在 backend/_internal，PyInstaller onedir 在
+# Resources 根）。早先这里硬编码 Resources/vermes_cli/__init__.py，在 Electron
+# .app 上必然不存在 —— grep 失败被 set -e/pipefail 捕获，脚本在第 6 节静默
+# 退出(exit 1)，后面所有检查（含第 7 节执行体探针）根本没跑，而输出看起来
+# 「前面全绿」，正是最容易误判为通过的那种假绿灯。
 echo ""
 echo "=== 6. 版本号 ==="
-INIT_VER=$(grep '__version__' vermes_cli/__init__.py | grep -o '"[^"]*"' | tr -d '"')
+INIT_VER=$(grep '__version__' vermes_cli/__init__.py 2>/dev/null | grep -o '"[^"]*"' | head -1 | tr -d '"' || true)
+VER_FILE=""
+DMG_VER=""
 if [[ "$TARGET" == *.app ]]; then
-  # .app 直传：从包内 vermes_cli/__init__.py 取版本（最权威）
-  DMG_VER=$(grep '__version__' "$APP_PATH/Contents/Resources/vermes_cli/__init__.py" 2>/dev/null | grep -o '"[^"]*"' | tr -d '"')
+  for cand in \
+    "$APP_PATH/Contents/Resources/vermes_cli/__init__.py" \
+    "$APP_PATH/Contents/Resources/backend/_internal/vermes_cli/__init__.py" \
+    "$APP_PATH/Contents/Resources/app/vermes_cli/__init__.py"; do
+    if [ -f "$cand" ]; then VER_FILE="$cand"; break; fi
+  done
+  if [ -n "$VER_FILE" ]; then
+    DMG_VER=$(grep '__version__' "$VER_FILE" 2>/dev/null | grep -o '"[^"]*"' | head -1 | tr -d '"' || true)
+  fi
 else
-  DMG_VER=$(echo "$TARGET" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
+  DMG_VER=$(echo "$TARGET" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
 fi
 if [ -n "$DMG_VER" ] && [ "$INIT_VER" = "$DMG_VER" ]; then
   ok "版本号一致: $INIT_VER"
 else
-  fail "版本号不一致: __init__.py=$INIT_VER, DMG=$DMG_VER"
+  fail "版本号不一致: __init__.py=$INIT_VER, 包内=${DMG_VER:-<缺失>}（文件=${VER_FILE:-未找到}）"
+fi
+
+# ── 7. 后端执行体符号（PYZ）──
+# 上面各项查的都是 datas 目录里的**文件副本**。执行体是 PYZ 里的字节码，
+# 两者可能不一致（PyInstaller 增量缓存），存在「datas 新、执行体旧」的组合。
+# 2026-11-23 凭据泄露事故就是这一类：源码修了、产物没重建，日志漏了三小时明文。
+# 这一节直接拆 PYZ 验锚点符号，并比对内嵌 gitHash 与 HEAD。
+echo ""
+echo "=== 7. 后端执行体符号 ==="
+PY_BIN="$ROOT_DIR/.venv/bin/python"
+if [ ! -x "$PY_BIN" ]; then
+  PY_BIN="$(command -v python3 || true)"
+fi
+if [ -n "$PY_BIN" ] && [ -x "$PY_BIN" ]; then
+  if ! "$PY_BIN" "$SCRIPT_DIR/verify-build-symbols.py" "$APP_PATH"; then
+    fail "后端执行体符号探针未通过（产物不可交付）"
+  fi
+else
+  fail "找不到 python 解释器，无法验证执行体符号"
 fi
 
 # ── 清理 ──

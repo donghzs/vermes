@@ -46,9 +46,11 @@ if [ -z "$DMG_FILE" ]; then
     exit 1
 fi
 
-bash scripts/verify-build.sh "$DMG_FILE"
-if [ $? -ne 0 ]; then
-    echo "❌ 构建产物自检失败"
+# 注意：build.sh 是 set -e，直接跑 verify-build.sh 失败会立刻终止，
+# 下面这行 `if [ $? -ne 0 ]` 永远执行不到（死代码，保留原式会误导后来的人）。
+# 改成 `if ! ...; then` 才能既保住「失败即停」又能打出明确原因。
+if ! bash scripts/verify-build.sh "$DMG_FILE"; then
+    echo "❌ 构建产物自检失败 —— 产物不可交付（不要用它安装/发布）"
     exit 1
 fi
 
