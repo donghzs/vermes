@@ -145,6 +145,59 @@ class TestSaveConversationRedaction:
         assert [m["role"] for m in data["messages"]] == ["user", "assistant"]
 
 
+class TestSaveSessionLogRedaction:
+    """可选 JSON 快照（sessions.write_json_snapshots）默认关，开启后必须全字段脱敏。
+
+    这条路径原先只脱敏 ``content``，``tool_calls`` 的 function.arguments 和
+    ``reasoning`` 原样落盘 —— 同一轮对话里粘的 key 会从这两个字段漏出去。
+    """
+
+    def _fake_agent(self, logs_dir):
+        return types.SimpleNamespace(
+            _session_json_enabled=True,
+            logs_dir=logs_dir,
+            session_id="sess-log-1",
+            model="test-model",
+            base_url="http://127.0.0.1:9/v1",
+            platform="cli",
+            session_start=datetime(2026, 11, 30, 6, 0, 0),
+            _cached_system_prompt="system prompt",
+            tools=[],
+            _clean_session_content=lambda x: x,
+        )
+
+    def test_tool_calls_and_reasoning_redacted(self, tmp_path):
+        import run_agent
+
+        messages = [
+            {"role": "user", "content": f"我的 key {TG_TOKEN}"},
+            {
+                "role": "assistant",
+                "content": "写入中",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "function": {
+                            "name": "write_env",
+                            "arguments": json.dumps({"AGNES_API_KEY": CPK_KEY}),
+                        },
+                    }
+                ],
+                "reasoning": f"用户给了 {CPK_KEY}，我需要写进 .env",
+            },
+        ]
+        run_agent.AIAgent._save_session_log(self._fake_agent(tmp_path), messages)
+
+        path = tmp_path / "session_sess-log-1.json"
+        assert path.exists(), "快照未生成"
+        raw = path.read_text(encoding="utf-8")
+        assert TG_TOKEN not in raw, "content 明文漏出"
+        assert CPK_KEY not in raw, "tool_calls / reasoning 明文漏出"
+        data = json.loads(raw)
+        assert data["message_count"] == 2
+        assert data["messages"][1]["tool_calls"][0]["id"] == "call_1"  # 结构保留
+
+
 class TestSaveGuiMessagesRedaction:
     """GUI 消息持久化：POST 上来的是内存态，落盘前必须脱敏。"""
 

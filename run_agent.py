@@ -112,7 +112,7 @@ from tools.browser_tool import cleanup_browser
 # Agent internals extracted to agent/ package for modularity
 from agent.memory_manager import sanitize_context
 from agent.error_classifier import FailoverReason
-from agent.redact import redact_sensitive_text
+from agent.redact import redact_sensitive_text, redact_nested
 from agent.model_metadata import (
     estimate_request_tokens_rough,  # noqa: F401  # re-exported for tests that mock.patch("run_agent.estimate_request_tokens_rough")
     is_local_endpoint,
@@ -1857,32 +1857,13 @@ class AIAgent:
 
     @staticmethod
     def _redact_message_content(content):
-        """Apply secret redaction to message content (str or list-of-parts).
+        """Deprecated shim — use :func:`agent.redact.redact_nested` instead.
 
-        Handles both plain-string content and the OpenAI/Anthropic multimodal
-        shape where ``content`` is a list of ``{"type": "text", "text": ...}``
-        / ``{"type": "image_url", ...}`` / ``{"type": "input_text", "content": ...}``
-        parts. Image / binary parts are left untouched; only text fields are
-        passed through ``redact_sensitive_text``.
-
-        Respects ``VERMES_REDACT_SECRETS`` via ``redact_sensitive_text`` —
-        when disabled the helper is effectively a no-op.
+        Retained because it is a ``@staticmethod`` on a widely-imported class
+        and third-party skill code may still call it by name. It delegates so
+        the behaviour (including multimodal ``content`` parts) stays identical.
         """
-        if content is None:
-            return content
-        if isinstance(content, str):
-            return redact_sensitive_text(content)
-        if isinstance(content, list):
-            redacted = []
-            for part in content:
-                if isinstance(part, dict):
-                    part = dict(part)
-                    if isinstance(part.get("text"), str):
-                        part["text"] = redact_sensitive_text(part["text"])
-                    if isinstance(part.get("content"), str):
-                        part["content"] = redact_sensitive_text(part["content"])
-                redacted.append(part)
-            return redacted
+        return redact_nested(content, force=False)
         return content
 
     def _save_session_log(self, messages: List[Dict[str, Any]] = None):
@@ -1920,15 +1901,14 @@ class AIAgent:
                 if msg.get("role") == "assistant" and msg.get("content"):
                     msg = dict(msg)
                     msg["content"] = self._clean_session_content(msg["content"])
-                # Defence-in-depth: redact credentials from every message
-                # content before persistence. Catches PATs / API keys / Bearer
-                # tokens that may have leaked into assistant responses, tool
-                # output, or user paste. Respects VERMES_REDACT_SECRETS via
-                # redact_sensitive_text — no-op when disabled. (#19798, #19845)
-                if "content" in msg:
-                    msg = dict(msg)
-                    msg["content"] = self._redact_message_content(msg.get("content"))
-                cleaned.append(msg)
+                # Defence-in-depth: redact credentials from **every** free-text
+                # field before persistence — not just ``content``. Tool call
+                # arguments and assistant reasoning carry the same pasted key,
+                # and this snapshot is a permanent on-disk artifact. (#19798,
+                # #19845 handled content only; tool_calls/reasoning leaked.)
+                # force=False keeps the pre-existing VERMES_REDACT_SECRETS
+                # semantics for this opt-in writer.
+                cleaned.append(redact_nested(msg, force=False))
 
             # Guard: never overwrite a larger session log with fewer messages.
             # Protects against data loss when a resumed agent starts with

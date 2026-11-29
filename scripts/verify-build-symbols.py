@@ -40,6 +40,11 @@ REQUIRED_SYMBOLS: dict[str, tuple[str, ...]] = {
     # 日志与工具 I/O 脱敏
     "vermes_cli.vermes_log": ("RedactingFormatter", "_make_formatter"),
     "agent.raw_event": ("_redacted_preview",),
+    # 全角分隔符 + 结构化导出脱敏（2.5.6）
+    # `_COLON_ATOM` 是模块级名字，进 co_names；它存在即证明全角分支已编译进包。
+    "agent.redact": ("_COLON_ATOM", "_EQUALS_ATOM", "redact_nested"),
+    # 会话快照写入改用 redact_nested 覆盖 tool_calls/reasoning（2.5.6）
+    "run_agent": ("redact_nested",),
 }
 
 # 反向探针：这个名字永远不该存在。若它「命中」，说明探针本身失效（比如
