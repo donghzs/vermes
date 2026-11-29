@@ -2642,11 +2642,15 @@ def _(rid, params: dict) -> dict:
         f"VERMES_conversation_{_time.strftime('%Y%m%d_%H%M%S')}.json"
     )
     try:
+        # session["history"] 是内存态（含用户原文），写盘前必须脱敏 ——
+        # 与 /save 快照同一条出口，同样的理由。
+        from agent.redact import redact_nested
+
         with open(filename, "w", encoding="utf-8") as f:
             json.dump(
                 {
                     "model": getattr(session["agent"], "model", ""),
-                    "messages": session.get("history", []),
+                    "messages": redact_nested(session.get("history", [])),
                 },
                 f,
                 indent=2,

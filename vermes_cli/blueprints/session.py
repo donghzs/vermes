@@ -691,7 +691,13 @@ async def save_gui_messages(session_id: str, request: Request):
     body = await request.json()
     messages = body.get("messages", [])
     msg_file = _MSG_DIR / f"{session_id}.json"
-    msg_file.write_text(_json.dumps(messages, ensure_ascii=False), encoding="utf-8")
+    # 前端 POST 上来的是内存态原文；落盘前脱敏，与 /save、TUI session.save
+    # 同一条出口。读回时 GUI 看到的是 ***，与 state.db 里的形态一致。
+    from agent.redact import redact_nested
+
+    msg_file.write_text(
+        _json.dumps(redact_nested(messages), ensure_ascii=False), encoding="utf-8"
+    )
     return {"ok": True, "count": len(messages)}
 
 async def load_gui_messages(session_id: str):

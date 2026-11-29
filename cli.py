@@ -6176,12 +6176,16 @@ class VermesCLI:
         path = saved_dir / f"VERMES_conversation_{timestamp}.json"
 
         try:
+            # 内存里的 history 是用户输入原文（append_message 只在写库时脱敏），
+            # 快照写盘是永久留存，必须在导出前自己脱一次。
+            from agent.redact import redact_nested
+
             with open(path, "w", encoding="utf-8") as f:
                 json.dump({
                     "model": self.model,
                     "session_id": self.session_id,
                     "session_start": self.session_start.isoformat(),
-                    "messages": self.conversation_history,
+                    "messages": redact_nested(self.conversation_history),
                 }, f, indent=2, ensure_ascii=False)
             logger.info(f"(^_^)v Conversation snapshot saved to: {path}")
             if self.session_id:

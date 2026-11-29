@@ -107,16 +107,28 @@ _PREFIX_PATTERNS = [
     r"cpk-[A-Za-z0-9_-]{10,}",          # Agnes provider key (cpk-…)
 ]
 
+# Separator atoms. CJK input methods silently convert ASCII ":" to full-width
+# "：" (U+FF1A) — a Chinese-locale user pasting a credential gets
+# ``8786082491：AAF...``, which an ASCII-only pattern lets through untouched
+# (observed live: the token row was stored verbatim and replayed into the
+# provider request body). The same applies to "=" → "＝" (U+FF1D), rarer but
+# real when values are hand-typed in a CJK IME. Every key/value rule below
+# shares these atoms so a full-width separator cannot downgrade redaction.
+_COLON_ATOM = r"[:：]"       # ':' + '：'
+_EQUALS_ATOM = r"[=＝]"      # '=' + '＝'
+_FULLWIDTH_COLON = "："      # U+FF1A — used by the substring gates
+_FULLWIDTH_EQUALS = "＝"     # U+FF1D
+
 # ENV assignment patterns: KEY=value where KEY contains a secret-like name
 _SECRET_ENV_NAMES = r"(?:API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH)"
 _ENV_ASSIGN_RE = re.compile(
-    rf"([A-Z0-9_]{{0,50}}{_SECRET_ENV_NAMES}[A-Z0-9_]{{0,50}})\s*=\s*(['\"]?)(\S+)\2",
+    rf"([A-Z0-9_]{{0,50}}{_SECRET_ENV_NAMES}[A-Z0-9_]{{0,50}})\s*{_EQUALS_ATOM}\s*(['\"]?)(\S+)\2",
 )
 
 # JSON field patterns: "apiKey": "value", "token": "value", etc.
 _JSON_KEY_NAMES = r"(?:api_?[Kk]ey|token|secret|password|access_token|refresh_token|auth_token|bearer|secret_value|raw_secret|secret_input|key_material)"
 _JSON_FIELD_RE = re.compile(
-    rf'("{_JSON_KEY_NAMES}")\s*:\s*"([^"]+)"',
+    rf'("{_JSON_KEY_NAMES}")\s*{_COLON_ATOM}\s*"([^"]+)"',
     re.IGNORECASE,
 )
 
@@ -126,7 +138,7 @@ _JSON_FIELD_RE = re.compile(
 # previous rule only matched ``Bearer``, so ``Basic <base64 user:pass>`` and
 # ``token <pat>`` leaked verbatim into logs/transcripts.
 _AUTH_HEADER_RE = re.compile(
-    r"((?:Proxy-)?Authorization:\s*)([A-Za-z][\w.+-]*\s+)?(\S+)",
+    rf"((?:Proxy-)?Authorization{_COLON_ATOM}\s*)([A-Za-z][\w.+-]*\s+)?(\S+)",
     re.IGNORECASE,
 )
 
@@ -138,14 +150,15 @@ _SECRET_HEADER_NAMES = (
     r"(?:x-api-key|x-goog-api-key|api-key|apikey|x-api-token|x-auth-token|x-access-token)"
 )
 _SECRET_HEADER_RE = re.compile(
-    rf"({_SECRET_HEADER_NAMES}\s*:\s*)(\S+)",
+    rf"({_SECRET_HEADER_NAMES}\s*{_COLON_ATOM}\s*)(\S+)",
     re.IGNORECASE,
 )
 
 # Telegram bot tokens: bot<digits>:<token> or <digits>:<token>,
-# where token part is restricted to [-A-Za-z0-9_] and length >= 30
+# where token part is restricted to [-A-Za-z0-9_] and length >= 30.
+# The separator tolerates the full-width "：" a CJK IME substitutes for ":".
 _TELEGRAM_RE = re.compile(
-    r"(bot)?(\d{8,}):([-A-Za-z0-9_]{30,})",
+    rf"(bot)?(\d{{8,}}){_COLON_ATOM}([-A-Za-z0-9_]{{30,}})",
 )
 
 # Private key blocks: -----BEGIN RSA PRIVATE KEY----- ... -----END RSA PRIVATE KEY-----
@@ -381,14 +394,14 @@ def redact_sensitive_text(text: str, *, force: bool = False, code_file: bool = F
 
     # ENV assignments: OPENAI_API_KEY=***  (skip for code files — false positives)
     if not code_file:
-        if "=" in text:
+        if "=" in text or _FULLWIDTH_EQUALS in text:
             def _redact_env(m):
                 name, quote, value = m.group(1), m.group(2), m.group(3)
                 return f"{name}={quote}{_mask_token(value)}{quote}"
             text = _ENV_ASSIGN_RE.sub(_redact_env, text)
 
         # JSON fields: "apiKey": "***"  (skip for code files — false positives)
-        if ":" in text and '"' in text:
+        if (":" in text or _FULLWIDTH_COLON in text) and '"' in text:
             def _redact_json(m):
                 key, value = m.group(1), m.group(2)
                 return f'{key}: "{_mask_token(value)}"'
@@ -404,15 +417,17 @@ def redact_sensitive_text(text: str, *, force: bool = False, code_file: bool = F
         )
 
     # API-key style headers (x-api-key, api-key, …). Header values are
-    # colon-separated, so gate on ":" — the regex itself is the precise filter.
-    if ":" in text:
+    # colon-separated, so gate on both colon forms — the regex is the precise
+    # filter; the gate only has to avoid false negatives.
+    if ":" in text or _FULLWIDTH_COLON in text:
         text = _SECRET_HEADER_RE.sub(
             lambda m: m.group(1) + _mask_token(m.group(2)),
             text,
         )
 
-    # Telegram bot tokens — pattern requires ":<token>" with digits prefix
-    if ":" in text:
+    # Telegram bot tokens — pattern requires ":<token>" (ASCII or full-width
+    # "：", since a CJK IME converts the colon on input) with digits prefix.
+    if ":" in text or _FULLWIDTH_COLON in text:
         def _redact_telegram(m):
             prefix = m.group(1) or ""
             digits = m.group(2)
@@ -461,7 +476,30 @@ def redact_sensitive_text(text: str, *, force: bool = False, code_file: bool = F
     return text
 
 
-# Substrings used to gate ``_PREFIX_RE`` execution. If none of these appear in
+def redact_nested(obj, *, force: bool = True):
+    """Recursively redact every string *value* inside a JSON-like structure.
+
+    Exists because in-memory conversation history is NOT the same thing as the
+    rows in ``state.db``: ``append_message`` redacts on the way to disk, but
+    ``conversation_history.append({"role": "user", "content": message})`` keeps
+    the user's raw turn. Any export that serialises the in-memory list
+    (``/save`` snapshot, TUI ``session.save``, GUI message persistence) writes
+    the plaintext turn verbatim unless it redacts here.
+
+    Only values are touched — dict keys are structural (``role``,
+    ``tool_call_id``, ``name``) and must survive intact. Defaults to
+    ``force=True``: these are permanent on-disk artifacts, so the
+    ``VERMES_REDACT_SECRETS`` preference does not apply.
+    """
+    if isinstance(obj, str):
+        return redact_sensitive_text(obj, force=force)
+    if isinstance(obj, dict):
+        return {k: redact_nested(v, force=force) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [redact_nested(v, force=force) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(redact_nested(v, force=force) for v in obj)
+    return obj
 # the input string, the prefix regex cannot match anything, so we skip it.
 # False positives are fine (they just run the regex, which then matches
 # nothing) — the bound is "no false negatives" and that holds because every

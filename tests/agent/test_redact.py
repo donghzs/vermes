@@ -210,6 +210,76 @@ class TestTelegramTokens:
         result = redact_sensitive_text(text)
         assert "ABCDEfghij" not in result
 
+    # ── 全角冒号（CJK 输入法自动转换）────────────────────────────────
+    # 中文输入法把 ":" 转成 "：" 是默认行为，不是用户的特殊操作。ASCII-only
+    # 的正则会让整条 token 原样落库并回灌 provider —— 这条曾是真实漏点。
+
+    def test_fullwidth_colon_token(self):
+        text = "8786082491：ABCDEfghijKLMNopqrstUVWXyz1234567890"
+        result = redact_sensitive_text(text)
+        assert "ABCDEfghij" not in result
+        assert "8786082491:***" in result
+
+    def test_fullwidth_colon_with_bot_prefix(self):
+        text = "bot8786082491：ABCDEfghijKLMNopqrstUVWXyz1234567890"
+        result = redact_sensitive_text(text)
+        assert "ABCDEfghij" not in result
+        assert "8786082491:***" in result
+
+    def test_fullwidth_colon_in_chinese_sentence(self):
+        """真实形态：用户在中文句子里粘贴，前后两个冒号都被转全角。"""
+        token = "8786082491：" + "A" * 35
+        text = f"我的 token 是：{token}，帮我写进 .env"
+        result = redact_sensitive_text(text)
+        assert "A" * 35 not in result
+        # 句子本身的中文冒号（无凭据）不受影响
+        assert "我的 token 是：" in result
+
+    def test_fullwidth_digits_with_fullwidth_colon(self):
+        """全角数字也要匹配 —— Python 的 \\d 默认认 Unicode 十进制数字。"""
+        text = "８７８６０８２４９１：" + "A" * 35
+        result = redact_sensitive_text(text)
+        assert "A" * 35 not in result
+
+    def test_ascii_colon_still_works(self):
+        """改全角不能破坏半角路径（回归锁）。"""
+        text = "8786082491:" + "A" * 35
+        assert "A" * 35 not in redact_sensitive_text(text)
+
+
+class TestFullWidthSeparators:
+    """全角分隔符在其它 key/value 规则上同样不能降级脱敏。"""
+
+    def test_secret_header_fullwidth_colon(self):
+        result = redact_sensitive_text("x-api-key：abc123secretvalue")
+        assert "abc123secretvalue" not in result
+
+    def test_env_assignment_fullwidth_equals(self):
+        result = redact_sensitive_text("FEISHU_APP_SECRET＝a1b2c3d4e5f6g7h8")
+        assert "a1b2c3d4e5f6g7h8" not in result
+
+    def test_json_field_fullwidth_colon(self):
+        result = redact_sensitive_text('{"token"："abc123secretvalue"}')
+        assert "abc123secretvalue" not in result
+
+    def test_authorization_header_fullwidth_colon(self):
+        result = redact_sensitive_text("Authorization：Bearer abc123secretvalue")
+        assert "abc123secretvalue" not in result
+
+    # ── 误伤面：中文正文里的全角标点必须原样保留 ──────────────────
+
+    def test_chinese_prose_with_fullwidth_punctuation_unchanged(self):
+        text = "结论：这个方案可行，成本＝1000 元。"
+        assert redact_sensitive_text(text) == text
+
+    def test_chinese_prose_with_clock_time_unchanged(self):
+        text = "时间 12:30 开会，编号 8786082491"
+        assert redact_sensitive_text(text) == text
+
+    def test_colon_without_secret_unchanged(self):
+        text = "备注：明天交付；负责人：张三"
+        assert redact_sensitive_text(text) == text
+
 
 class TestPassthrough:
     def test_empty_string(self):
